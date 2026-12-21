@@ -4,33 +4,748 @@ import Biscuit.Format.SymbolTable
 import Biscuit.Datalog.World
 import Biscuit.Datalog.Parser
 
-/-! Authorizer evaluation pipeline: chain verification, decoding, rule closure, checks, and policies. -/
+/-! Authorizer evaluation pipeline, snapshot/policy serialization, and high-level Token API. -/
 
 namespace Biscuit
 
+open Biscuit.Crypto
+open Biscuit.Datalog
+open Biscuit.Datalog.Parser
+open Biscuit.Format
+open Biscuit.Format.Protobuf
+
+def minBlockVersion : UInt32 := 3
+def maxBlockVersion : UInt32 := 6
+def minThirdPartyBlockVersion : UInt32 := 5
+
+/-- A check that failed during authorizer evaluation, tagged with its origin and index. -/
+structure FailedCheck where
+  origin     : Origin
+  checkIndex : Nat
+  check      : Check
+  deriving BEq
+
+/-- The policy that matched during authorizer evaluation. -/
+inductive MatchedPolicy where
+  | allow (index : Nat)
+  | deny  (index : Nat)
+  deriving Repr, DecidableEq, BEq
+
 /-- Authorization failure taxonomy matching Eclipse Biscuit conformance outcomes. -/
 inductive AuthError where
-  | crypto (err : Crypto.CryptoError)
-  | decode (err : Format.Protobuf.DecodeError)
-  | datalog (err : Datalog.RunError)
-  | failedCheck (blockOrigin : Datalog.Origin) (checkIndex : Nat)
-  | deniedByPolicy (policyIndex : Nat)
-  | noMatchingPolicy
-  deriving Repr, BEq
+  | crypto (err : CryptoError)
+  | decode (err : DecodeError)
+  | symbol (err : SymbolError)
+  | parse  (err : ParseError)
+  | unsupportedBlockVersion (blockIndex : Nat) (version : UInt32)
+  | invalidBlockFact  (blockIndex : Nat) (factIndex : Nat) (err : ValidationError)
+  | invalidBlockRule  (blockIndex : Nat) (ruleIndex : Nat) (rule : Rule) (err : ValidationError)
+  | invalidBlockCheck (blockIndex : Nat) (checkIndex : Nat) (err : ValidationError)
+  | datalog (err : RunError)
+  | unauthorized (policy : MatchedPolicy) (failedChecks : Array FailedCheck)
+  | noMatchingPolicy (failedChecks : Array FailedCheck)
+  deriving BEq
 
 /-- Top-level authorization verdict. -/
 inductive AuthDecision where
   | allow (matchedPolicyIndex : Nat)
   | deny  (reason : AuthError)
-  deriving Repr, BEq
+  deriving BEq
 
-/-- Authorizer configuration holding ambient facts, rules, checks, policies, and limits. -/
+/-- A decoded, version-checked, symbol-remapped token block loaded into an `Authorizer`. -/
+structure LoadedBlock where
+  context     : Option String := none
+  version     : UInt32 := 3
+  facts       : Array Fact := #[]
+  rules       : Array Rule := #[]
+  checks      : Array Check := #[]
+  scopes      : Array Scope := #[]
+  externalKey : Option PublicKey := none
+  deriving BEq
+
+/-- Verified Biscuit token with decoded raw blocks and accumulated first-party symbol table. -/
+structure Token where
+  raw     : RawToken
+  rootAlg : Option Algorithm := none
+  symbols : SymbolTable
+  blocks  : Array Protobuf.Block
+  deriving BEq
+
+/-- Authorizer holding unified symbol table, ambient declarations, loaded token blocks, world state, and limits. -/
 structure Authorizer where
-  symbols  : Format.SymbolTable := {}
-  facts    : Array Datalog.Fact := #[]
-  rules    : Array Datalog.Rule := #[]
-  checks   : Array Datalog.Check := #[]
-  policies : Array Datalog.Policy := #[]
-  limits   : Datalog.RunLimits := {}
+  symbols       : SymbolTable := {}
+  scopes        : Array Scope := #[]
+  facts         : Array Fact := #[]
+  rules         : Array Rule := #[]
+  checks        : Array Check := #[]
+  policies      : Array Policy := #[]
+  tokenBlocks   : Array LoadedBlock := #[]
+  world         : World := {}
+  limits        : RunLimits := RunLimits.specDefault
+  executionTime : UInt64 := 0
+  ffi           : Expr.FfiTable := {}
+
+/-! ### Symbol Validation & Remapping Between SymbolTables -/
+
+private abbrev RemapM := StateT SymbolTable (Except SymbolError)
+
+private def remapSym (src : SymbolTable) (idx : UInt64) : RemapM UInt64 := do
+  let s ← match src.resolve idx with
+    | .ok s    => pure s
+    | .error e => throw e
+  let dst ← get
+  let (dst', newIdx) := dst.intern s
+  set dst'
+  pure newIdx
+
+private def remapVar (src : SymbolTable) (id : UInt32) : RemapM UInt32 := do
+  match src.resolve? id.toUInt64 with
+  | none =>
+      if id.toNat < defaultSymbolOffset then pure id
+      else throw (.unknownSymbol id.toUInt64)
+  | some s =>
+      let dst ← get
+      let (dst', newIdx) := dst.intern s
+      set dst'
+      pure newIdx.toUInt32
+
+private def remapPublicKeyIdx (src : SymbolTable) (pkIdx : Int64) : RemapM Int64 := do
+  if pkIdx.toInt < 0 then
+    throw (.unknownPublicKey 0)
+  let pk ← match src.resolvePublicKey pkIdx.toInt.toNat with
+    | .ok pk   => pure pk
+    | .error e => throw e
+  let dst ← get
+  let (dst', newIdx) := dst.internPublicKey pk
+  set dst'
+  pure (Int64.ofNat newIdx)
+
+private def remapScope (src : SymbolTable) : Scope → RemapM Scope
+  | .authority      => pure .authority
+  | .previous       => pure .previous
+  | .publicKey idx  => .publicKey <$> remapPublicKeyIdx src idx
+
+private def remapMapKey (src : SymbolTable) : MapKey → RemapM MapKey
+  | .integer v  => pure (.integer v)
+  | .string sym => .string <$> remapSym src sym
+
+mutual
+  private def remapTerm (src : SymbolTable) : Term → RemapM Term
+    | .variable id     => .variable <$> remapVar src id
+    | .integer v       => pure (.integer v)
+    | .string sym      => .string <$> remapSym src sym
+    | .date ts         => pure (.date ts)
+    | .bytes bs        => pure (.bytes bs)
+    | .bool b          => pure (.bool b)
+    | .null            => pure .null
+    | .set (.mk xs)    => (.set ∘ List.toArray) <$> remapTermList src xs
+    | .array (.mk xs)  => (.array ∘ List.toArray) <$> remapTermList src xs
+    | .map (.mk xs)    => (.map ∘ List.toArray) <$> remapMapEntries src xs
+  termination_by t => sizeOf t
+
+  private def remapTermList (src : SymbolTable) : List Term → RemapM (List Term)
+    | [] => pure []
+    | x :: xs => do
+        let x' ← remapTerm src x
+        let xs' ← remapTermList src xs
+        pure (x' :: xs')
+  termination_by l => sizeOf l
+
+  private def remapMapEntries (src : SymbolTable) : List (MapKey × Term) → RemapM (List (MapKey × Term))
+    | [] => pure []
+    | (k, v) :: xs => do
+        let k' ← remapMapKey src k
+        let v' ← remapTerm src v
+        let xs' ← remapMapEntries src xs
+        pure ((k', v') :: xs')
+  termination_by l => sizeOf l
+end
+
+private def remapPredicate (src : SymbolTable) (p : Predicate) : RemapM Predicate := do
+  let name' ← remapSym src p.name
+  let terms' ← remapTermList src p.terms.toList
+  pure { name := name', terms := terms'.toArray }
+
+private def remapFact (src : SymbolTable) (f : Fact) : RemapM Fact := do
+  let pred' ← remapPredicate src f.predicate
+  pure { predicate := pred' }
+
+private def remapOpUnary (src : SymbolTable) : OpUnary → RemapM OpUnary
+  | .ffi name => .ffi <$> remapSym src name
+  | u         => pure u
+
+private def remapOpBinary (src : SymbolTable) : OpBinary → RemapM OpBinary
+  | .ffi name => .ffi <$> remapSym src name
+  | b         => pure b
+
+mutual
+  private def remapOp (src : SymbolTable) : Op → RemapM Op
+    | .value t             => .value <$> remapTerm src t
+    | .unary u             => .unary <$> remapOpUnary src u
+    | .binary b            => .binary <$> remapOpBinary src b
+    | .closure ps (.mk os) => do
+        let ps' ← ps.mapM (remapVar src)
+        let os' ← remapOpList src os
+        pure (.closure ps' os'.toArray)
+  termination_by op => sizeOf op
+
+  private def remapOpList (src : SymbolTable) : List Op → RemapM (List Op)
+    | [] => pure []
+    | op :: rest => do
+        let op' ← remapOp src op
+        let rest' ← remapOpList src rest
+        pure (op' :: rest')
+  termination_by l => sizeOf l
+end
+
+private def remapExpression (src : SymbolTable) (e : Expression) : RemapM Expression := do
+  let ops' ← remapOpList src e.ops.toList
+  pure { ops := ops'.toArray }
+
+private def remapRule (src : SymbolTable) (r : Rule) : RemapM Rule := do
+  let head' ← remapPredicate src r.head
+  let body' ← r.body.mapM (remapPredicate src)
+  let exprs' ← r.expressions.mapM (remapExpression src)
+  let scopes' ← r.scopes.mapM (remapScope src)
+  pure { head := head', body := body', expressions := exprs', scopes := scopes' }
+
+private def remapCheck (src : SymbolTable) (c : Check) : RemapM Check := do
+  let qs' ← c.queries.mapM (remapRule src)
+  pure { c with queries := qs' }
+
+private def remapPolicy (src : SymbolTable) (p : Policy) : RemapM Policy := do
+  let qs' ← p.queries.mapM (remapRule src)
+  pure { p with queries := qs' }
+
+private def remapBlock (src : SymbolTable) (blk : Protobuf.Block)
+    (extKey : Option PublicKey) : RemapM LoadedBlock := do
+  let facts' ← blk.facts.mapM (remapFact src)
+  let rules' ← blk.rules.mapM (remapRule src)
+  let checks' ← blk.checks.mapM (remapCheck src)
+  let scopes' ← blk.scope.mapM (remapScope src)
+  pure {
+    context := blk.context
+    version := blk.version.getD minBlockVersion
+    facts := facts'
+    rules := rules'
+    checks := checks'
+    scopes := scopes'
+    externalKey := extKey
+  }
+
+/-- Validate that every symbol and public-key index in `blk` resolves in `blockSt`. -/
+private def validateBlockSymbols (blockSt : SymbolTable) (blk : Protobuf.Block) :
+    Except SymbolError Unit := do
+  let _ ← (remapBlock blockSt blk none).run blockSt
+  pure ()
+
+private def validateBlockVersion (blockIdx : Nat) (isThirdParty : Bool) (blk : Protobuf.Block) :
+    Except AuthError Unit := do
+  let ver := blk.version.getD 0
+  if ver < minBlockVersion || ver > maxBlockVersion then
+    throw (.unsupportedBlockVersion blockIdx ver)
+  if isThirdParty && ver < minThirdPartyBlockVersion then
+    throw (.unsupportedBlockVersion blockIdx ver)
+
+private def validateBlockAst (blockIdx : Nat) (blk : Protobuf.Block) : Except AuthError Unit := do
+  for h : j in [0 : blk.facts.size] do
+    if let .error e := blk.facts[j].validate then
+      throw (.invalidBlockFact blockIdx j e)
+  for h : j in [0 : blk.rules.size] do
+    let r := blk.rules[j]
+    if let .error e := r.validate then
+      throw (.invalidBlockRule blockIdx j r e)
+  for h : j in [0 : blk.checks.size] do
+    if let .error e := blk.checks[j].validate then
+      throw (.invalidBlockCheck blockIdx j e)
+
+/-! ### High-Level Token Construction, Parsing, Attenuation, Third-Party & Sealing -/
+
+namespace Token
+
+def toBytes (tok : Token) : ByteArray :=
+  encodeRawToken tok.raw
+
+def revocationIds (tok : Token) : Array ByteArray :=
+  Crypto.revocationIds tok.raw tok.rootAlg
+
+def blockCount (tok : Token) : Nat :=
+  1 + tok.raw.blocks.size
+
+def isSealed (tok : Token) : Bool :=
+  tok.raw.isSealed
+
+end Token
+
+/-- Decode and cryptographically verify a serialized Biscuit token, validating all block
+    versions and symbol/public-key references (preventing forward references). -/
+def parseToken {m : Type → Type} [Monad m] (suite : SignatureSuite m)
+    (rootPk : PublicKey) (bytes : ByteArray)
+    (allowSealed : Bool := true) (decodeLimits : DecodeLimits := {}) :
+    Except AuthError Token := do
+  let raw ← match decodeRawToken bytes decodeLimits with
+    | .ok r    => pure r
+    | .error e => throw (.decode e)
+  if let .error e := verifyChain suite rootPk raw allowSealed then
+    throw (.crypto e)
+  let allSigned := #[raw.authority] ++ raw.blocks
+  let mut tokenSt := SymbolTable.empty
+  let mut decodedBlocks : Array Protobuf.Block := Array.mkEmpty allSigned.size
+  for h : i in [0 : allSigned.size] do
+    let sb := allSigned[i]
+    let blk ← match decodeBlock sb.block decodeLimits with
+      | .ok b    => pure b
+      | .error e => throw (.decode e)
+    let is3p := sb.externalSignature.isSome
+    validateBlockVersion i is3p blk
+    let (nextTokenSt, blockSt) ← match tokenSt.forBlock is3p blk.symbols blk.publicKeys with
+      | .ok pair => pure pair
+      | .error e => throw (.symbol e)
+    if let .error e := validateBlockSymbols blockSt blk then
+      throw (.symbol e)
+    tokenSt := nextTokenSt
+    decodedBlocks := decodedBlocks.push blk
+  pure { raw, rootAlg := some rootPk.algorithm, symbols := tokenSt, blocks := decodedBlocks }
+
+private def liftCrypto {m : Type → Type} [Monad m] {α : Type}
+    (act : m (Except CryptoError α)) : ExceptT AuthError m α :=
+  ExceptT.mk (do
+    match ← act with
+    | .ok a    => pure (.ok a)
+    | .error e => pure (.error (.crypto e)))
+
+/-- Create a fresh single-block Biscuit token from Datalog source code. -/
+def createToken {m : Type → Type} [Monad m] (suite : SignatureSuite m)
+    (rootSk : SecretKey) (authorityCode : String)
+    (params : Params := {}) (context : Option String := none)
+    (version : UInt32 := maxBlockVersion) (nextAlg : Algorithm := rootSk.algorithm)
+    (sigVersion : UInt32 := 1) (rootKeyId : Option UInt32 := none) :
+    m (Except AuthError Token) :=
+  ExceptT.run do
+    let parsed ← match parseBlock authorityCode SymbolTable.empty params with
+      | .ok p    => pure p
+      | .error e => throw (.parse e)
+    let blk : Protobuf.Block := {
+      symbols := parsed.symbols.symbols
+      context := context
+      version := some version
+      facts := parsed.facts
+      rules := parsed.rules
+      checks := parsed.checks
+      scope := parsed.scopes
+      publicKeys := parsed.symbols.publicKeys
+    }
+    let raw ← liftCrypto (createAuthority suite rootSk (encodeBlock blk) nextAlg sigVersion rootKeyId)
+    pure { raw, rootAlg := some rootSk.algorithm, symbols := parsed.symbols, blocks := #[blk] }
+
+/-- Offline-attenuate an unsealed token by appending a new first-party block from Datalog source. -/
+def attenuateToken {m : Type → Type} [Monad m] (suite : SignatureSuite m)
+    (tok : Token) (blockCode : String)
+    (params : Params := {}) (context : Option String := none)
+    (version : UInt32 := maxBlockVersion)
+    (nextAlg : Algorithm := tok.raw.lastBlock.nextKey.algorithm)
+    (sigVersion : UInt32 := 1) : m (Except AuthError Token) :=
+  ExceptT.run do
+    let symOff := tok.symbols.currentSymbolOffset
+    let pkOff := tok.symbols.currentPublicKeyOffset
+    let parsed ← match parseBlock blockCode tok.symbols params with
+      | .ok p    => pure p
+      | .error e => throw (.parse e)
+    let blk : Protobuf.Block := {
+      symbols := parsed.symbols.splitSymbolsFrom symOff
+      context := context
+      version := some version
+      facts := parsed.facts
+      rules := parsed.rules
+      checks := parsed.checks
+      scope := parsed.scopes
+      publicKeys := parsed.symbols.splitPublicKeysFrom pkOff
+    }
+    let raw' ← liftCrypto (appendBlock suite tok.raw (encodeBlock blk) nextAlg sigVersion)
+    pure {
+      raw := raw'
+      rootAlg := tok.rootAlg
+      symbols := parsed.symbols
+      blocks := tok.blocks.push blk
+    }
+
+/-- Create a third-party block request for an unsealed token. -/
+def createThirdPartyRequest (tok : Token) : Except AuthError Crypto.ThirdPartyBlockRequest :=
+  match Crypto.createThirdPartyRequest tok.raw with
+  | .ok req  => .ok req
+  | .error e => .error (.crypto e)
+
+/-- Sign a third-party block (with an isolated local symbol table) bound to `req`. -/
+def createThirdPartyBlock {m : Type → Type} [Monad m] (suite : SignatureSuite m)
+    (req : Crypto.ThirdPartyBlockRequest) (externalSk : SecretKey) (blockCode : String)
+    (params : Params := {}) (context : Option String := none)
+    (version : UInt32 := maxBlockVersion) : m (Except AuthError ThirdPartyBlockContents) :=
+  ExceptT.run do
+    let parsed ← match parseBlock blockCode SymbolTable.empty params with
+      | .ok p    => pure p
+      | .error e => throw (.parse e)
+    let ver := if version < minThirdPartyBlockVersion then minThirdPartyBlockVersion else version
+    let blk : Protobuf.Block := {
+      symbols := parsed.symbols.symbols
+      context := context
+      version := some ver
+      facts := parsed.facts
+      rules := parsed.rules
+      checks := parsed.checks
+      scope := parsed.scopes
+      publicKeys := parsed.symbols.publicKeys
+    }
+    liftCrypto (Crypto.createThirdPartyBlock suite req externalSk (encodeBlock blk))
+
+/-- Verify and append a signed third-party block without mutating the token's first-party symbol table. -/
+def appendThirdPartyBlock {m : Type → Type} [Monad m] (suite : SignatureSuite m)
+    (tok : Token) (contents : ThirdPartyBlockContents)
+    (expectedExternalPk : Option PublicKey := none)
+    (nextAlg : Algorithm := tok.raw.lastBlock.nextKey.algorithm)
+    (decodeLimits : DecodeLimits := {}) : m (Except AuthError Token) :=
+  ExceptT.run do
+    let blk ← match decodeBlock contents.payload decodeLimits with
+      | .ok b    => pure b
+      | .error e => throw (.decode e)
+    validateBlockVersion tok.blocks.size true blk
+    let localSt ← match SymbolTable.isolated blk.symbols blk.publicKeys with
+      | .ok st   => pure st
+      | .error e => throw (.symbol e)
+    if let .error e := validateBlockSymbols localSt blk then
+      throw (.symbol e)
+    let raw' ← liftCrypto (Crypto.appendThirdPartyBlock suite tok.raw contents expectedExternalPk nextAlg)
+    pure {
+      raw := raw'
+      rootAlg := tok.rootAlg
+      symbols := tok.symbols
+      blocks := tok.blocks.push blk
+    }
+
+/-- Seal an unsealed token against further attenuation. -/
+def sealToken {m : Type → Type} [Monad m] (suite : SignatureSuite m)
+    (tok : Token) : m (Except AuthError Token) :=
+  ExceptT.run do
+    let raw' ← liftCrypto (Crypto.«seal» suite tok.raw)
+    pure { tok with raw := raw' }
+
+/-! ### Authorizer Operations -/
+
+namespace Authorizer
+
+def empty : Authorizer := {}
+
+def withLimits (auth : Authorizer) (limits : RunLimits) : Authorizer :=
+  { auth with limits := limits }
+
+def withFfi (auth : Authorizer) (ffi : Expr.FfiTable) : Authorizer :=
+  { auth with ffi := ffi }
+
+/-- Parse Datalog source (scopes, facts, rules, checks, policies) and add to `auth`. -/
+def addCode (auth : Authorizer) (code : String) (params : Params := {}) :
+    Except AuthError Authorizer := do
+  let parsed ← match parseAuthorizer code auth.symbols params with
+    | .ok p    => pure p
+    | .error e => throw (.parse e)
+  pure {
+    auth with
+    symbols  := parsed.symbols
+    scopes   := auth.scopes ++ parsed.scopes
+    facts    := auth.facts ++ parsed.facts
+    rules    := auth.rules ++ parsed.rules
+    checks   := auth.checks ++ parsed.checks
+    policies := auth.policies ++ parsed.policies
+  }
+
+/-- Load a verified `Token` into `auth`, validating block ASTs and remapping all symbols/public keys
+    (including isolated third-party blocks) into `auth.symbols`. -/
+def addToken (auth : Authorizer) (tok : Token) : Except AuthError Authorizer := do
+  let allSigned := #[tok.raw.authority] ++ tok.raw.blocks
+  let mut tokenSt := SymbolTable.empty
+  let mut dstSt := auth.symbols
+  let mut loaded : Array LoadedBlock := Array.mkEmpty tok.blocks.size
+  for h : i in [0 : tok.blocks.size] do
+    let blk := tok.blocks[i]
+    let extKey := allSigned[i]?.bind fun sb => sb.externalSignature.map (·.publicKey)
+    let is3p := extKey.isSome
+    let (nextTokenSt, blockSt) ← match tokenSt.forBlock is3p blk.symbols blk.publicKeys with
+      | .ok pair => pure pair
+      | .error e => throw (.symbol e)
+    validateBlockAst i blk
+    let (remapped, dstSt') ← match (remapBlock blockSt blk extKey).run dstSt with
+      | .ok pair => pure pair
+      | .error e => throw (.symbol e)
+    tokenSt := nextTokenSt
+    dstSt := dstSt'
+    loaded := loaded.push remapped
+  pure { auth with symbols := dstSt, tokenBlocks := loaded }
+
+/-- Collect verified external public keys aligned with block indices `0 .. tokenBlocks.size - 1`. -/
+def blockExternalKeys (auth : Authorizer) : Array (Option PublicKey) :=
+  auth.tokenBlocks.map (·.externalKey)
+
+/-- Build the base `World` containing all authorizer and token-block base facts. -/
+private def initWorld (auth : Authorizer) : World := Id.run do
+  let mut w := auth.world.addFacts .authorizer auth.facts
+  for h : i in [0 : auth.tokenBlocks.size] do
+    w := w.addFacts (.block i) auth.tokenBlocks[i].facts
+  return w
+
+/-- Collect all scoped rules (authorizer rules followed by token-block rules in block order). -/
+private def allScopedRules (auth : Authorizer) : Array ScopedRule := Id.run do
+  let mut out : Array ScopedRule := #[]
+  for r in auth.rules do
+    out := out.push { origin := .authorizer, rule := r, blockScopes := auth.scopes }
+  for h : i in [0 : auth.tokenBlocks.size] do
+    let blk := auth.tokenBlocks[i]
+    for r in blk.rules do
+      out := out.push { origin := .block i, rule := r, blockScopes := blk.scopes }
+  return out
+
+/-- Collect all scoped checks (authorizer checks first, then each token block in order). -/
+private def allScopedChecks (auth : Authorizer) : Array ScopedCheck := Id.run do
+  let mut out : Array ScopedCheck := #[]
+  for h : j in [0 : auth.checks.size] do
+    out := out.push {
+      origin := .authorizer
+      checkIndex := j
+      check := auth.checks[j]
+      blockScopes := auth.scopes
+    }
+  for h : i in [0 : auth.tokenBlocks.size] do
+    let blk := auth.tokenBlocks[i]
+    for h2 : j in [0 : blk.checks.size] do
+      out := out.push {
+        origin := .block i
+        checkIndex := j
+        check := blk.checks[j]
+        blockScopes := blk.scopes
+      }
+  return out
+
+private def lookupCheck (auth : Authorizer) (origin : Origin) (checkIndex : Nat) : Check :=
+  match origin with
+  | .authorizer => auth.checks[checkIndex]?.getD { queries := #[] }
+  | .block i =>
+      match auth.tokenBlocks[i]? with
+      | some blk => blk.checks[checkIndex]?.getD { queries := #[] }
+      | none     => { queries := #[] }
+
+/-- Run bounded fixed-point rule closure and return the updated `Authorizer`. -/
+def run (auth : Authorizer) : Except AuthError Authorizer := do
+  let w0 := auth.initWorld
+  let extKeys := auth.blockExternalKeys
+  match w0.runRules auth.allScopedRules auth.symbols extKeys auth.limits auth.ffi with
+  | .error e => .error (.datalog e)
+  | .ok w1   => .ok { auth with world := w1 }
+
+/-- Execute the full authorization pipeline (rule closure → all checks → sequential policies),
+    returning both the final `Authorizer` (with populated `world`) and the `AuthDecision`. -/
+def evaluate (auth : Authorizer) : Authorizer × AuthDecision :=
+  let w0 := auth.initWorld
+  let extKeys := auth.blockExternalKeys
+  match w0.runRules auth.allScopedRules auth.symbols extKeys auth.limits auth.ffi with
+  | .error e => ({ auth with world := w0 }, .deny (.datalog e))
+  | .ok w1 =>
+      let checks := auth.allScopedChecks
+      match w1.evalChecks checks auth.symbols extKeys auth.limits auth.ffi with
+      | .error e => ({ auth with world := w1 }, .deny (.datalog e))
+      | .ok (w2, failedIds) =>
+          let failedChecks := failedIds.map fun (orig, idx) =>
+            { origin := orig, checkIndex := idx, check := auth.lookupCheck orig idx }
+          match w2.evalPolicies auth.policies auth.symbols auth.scopes extKeys auth.limits auth.ffi with
+          | .error e => ({ auth with world := w2 }, .deny (.datalog e))
+          | .ok (w3, outcome) =>
+              let auth' := { auth with world := w3 }
+              match outcome with
+              | .allow idx =>
+                  if failedChecks.isEmpty then (auth', .allow idx)
+                  else (auth', .deny (.unauthorized (.allow idx) failedChecks))
+              | .deny idx =>
+                  (auth', .deny (.unauthorized (.deny idx) failedChecks))
+              | .noMatch =>
+                  (auth', .deny (.noMatchingPolicy failedChecks))
+
+/-- Evaluate authorization and return the `AuthDecision`. -/
+def authorize (auth : Authorizer) : AuthDecision :=
+  auth.evaluate.2
+
+/-- Execute a query rule against the authorizer world (running rule closure if needed). -/
+def query (auth : Authorizer) (rule : Rule) : Except AuthError (Array Fact) := do
+  let auth' ←
+    if auth.world.iterations == 0 &&
+        (!auth.facts.isEmpty || !auth.rules.isEmpty || !auth.tokenBlocks.isEmpty) then
+      auth.run
+    else
+      pure auth
+  match auth'.world.query rule auth'.symbols .authorizer auth'.scopes
+      auth'.blockExternalKeys auth'.limits auth'.ffi with
+  | .error e        => .error (.datalog e)
+  | .ok (_, facts)  => .ok facts
+
+/-- Parse and execute a Datalog query rule string against the authorizer world. -/
+def queryCode (auth : Authorizer) (ruleCode : String) (params : Params := {}) :
+    Except AuthError (Array Fact) := do
+  let (rule, st') ← match parseRule ruleCode auth.symbols params with
+    | .ok pair => pure pair
+    | .error e => throw (.parse e)
+  ({ auth with symbols := st' }).query rule
+
+/-! ### `AuthorizerPolicies` Serialization -/
+
+def toPolicies (auth : Authorizer) : AuthorizerPolicies := {
+  symbols := auth.symbols.symbols
+  version := some maxBlockVersion
+  facts := auth.facts
+  rules := auth.rules
+  checks := auth.checks
+  policies := auth.policies
+}
+
+def toPoliciesBytes (auth : Authorizer) : ByteArray :=
+  encodeAuthorizerPolicies auth.toPolicies
+
+def addPolicies (auth : Authorizer) (ap : AuthorizerPolicies) : Except AuthError Authorizer := do
+  let srcSt ← match SymbolTable.isolated ap.symbols #[] with
+    | .ok st   => pure st
+    | .error e => throw (.symbol e)
+  let action : RemapM (Array Fact × Array Rule × Array Check × Array Policy) := do
+    let fs ← ap.facts.mapM (remapFact srcSt)
+    let rs ← ap.rules.mapM (remapRule srcSt)
+    let cs ← ap.checks.mapM (remapCheck srcSt)
+    let ps ← ap.policies.mapM (remapPolicy srcSt)
+    pure (fs, rs, cs, ps)
+  let ((fs, rs, cs, ps), dstSt) ← match action.run auth.symbols with
+    | .ok pair => pure pair
+    | .error e => throw (.symbol e)
+  pure {
+    auth with
+    symbols := dstSt
+    facts := auth.facts ++ fs
+    rules := auth.rules ++ rs
+    checks := auth.checks ++ cs
+    policies := auth.policies ++ ps
+  }
+
+def addPoliciesBytes (auth : Authorizer) (bytes : ByteArray) (decodeLimits : DecodeLimits := {}) :
+    Except AuthError Authorizer := do
+  let ap ← match decodeAuthorizerPolicies bytes decodeLimits with
+    | .ok p    => pure p
+    | .error e => throw (.decode e)
+  auth.addPolicies ap
+
+/-! ### `AuthorizerSnapshot` Serialization -/
+
+private def groupFactsByOrigin (tfs : Array TaggedFact) : Array GeneratedFacts := Id.run do
+  let mut groups : Array GeneratedFacts := #[]
+  for tf in tfs do
+    let origs := canonicalizeOrigins tf.origins
+    match groups.findIdx? (fun g => g.origins == origs) with
+    | some idx =>
+        if h : idx < groups.size then
+          let g := groups[idx]
+          groups := groups.set idx { g with facts := g.facts.push tf.fact }
+    | none =>
+        groups := groups.push { origins := origs, facts := #[tf.fact] }
+  return groups
+
+def toSnapshot (auth : Authorizer) : AuthorizerSnapshot :=
+  let snapBlocks := auth.tokenBlocks.map fun b => {
+    context := b.context
+    version := some b.version
+    facts := b.facts
+    rules := b.rules
+    checks := b.checks
+    scope := b.scopes
+    externalKey := b.externalKey
+  }
+  let authBlock : SnapshotBlock := {
+    version := some maxBlockVersion
+    facts := auth.facts
+    rules := auth.rules
+    checks := auth.checks
+    scope := auth.scopes
+  }
+  {
+    limits := auth.limits
+    executionTime := auth.executionTime
+    elapsedSteps := some auth.world.steps
+    world := {
+      version := some maxBlockVersion
+      symbols := auth.symbols.symbols
+      publicKeys := auth.symbols.publicKeys
+      blocks := snapBlocks
+      authorizerBlock := authBlock
+      authorizerPolicies := auth.policies
+      generatedFacts := groupFactsByOrigin auth.world.facts
+      iterations := auth.world.iterations
+    }
+  }
+
+def toSnapshotBytes (auth : Authorizer) : ByteArray :=
+  encodeAuthorizerSnapshot auth.toSnapshot
+
+def fromSnapshot (snap : AuthorizerSnapshot) : Except AuthError Authorizer := do
+  let w := snap.world
+  let st : SymbolTable := { symbols := w.symbols, publicKeys := w.publicKeys }
+  let blocks := w.blocks.map fun sb => {
+    context := sb.context
+    version := sb.version.getD minBlockVersion
+    facts := sb.facts
+    rules := sb.rules
+    checks := sb.checks
+    scopes := sb.scope
+    externalKey := sb.externalKey
+  }
+  let mut world : World := {
+    facts := #[]
+    iterations := w.iterations
+    steps := snap.elapsedSteps.getD 0
+  }
+  for gf in w.generatedFacts do
+    for f in gf.facts do
+      world := world.addTaggedFact { origins := gf.origins, fact := f }
+  pure {
+    symbols := st
+    scopes := w.authorizerBlock.scope
+    facts := w.authorizerBlock.facts
+    rules := w.authorizerBlock.rules
+    checks := w.authorizerBlock.checks
+    policies := w.authorizerPolicies
+    tokenBlocks := blocks
+    world := world
+    limits := { snap.limits with maxSteps := some (snap.limits.maxSteps.getD RunLimits.defaultMaxSteps) }
+    executionTime := snap.executionTime
+  }
+
+def fromSnapshotBytes (bytes : ByteArray) (decodeLimits : DecodeLimits := {}) :
+    Except AuthError Authorizer := do
+  let snap ← match decodeAuthorizerSnapshot bytes decodeLimits with
+    | .ok s    => pure s
+    | .error e => throw (.decode e)
+  fromSnapshot snap
+
+end Authorizer
+
+/-- One-shot convenience helper: verify `tokenBytes`, load `authorizerCode`, and evaluate authorization. -/
+def authorizeWithState {m : Type → Type} [Monad m] (suite : SignatureSuite m)
+    (rootPk : PublicKey) (tokenBytes : ByteArray) (authorizerCode : String)
+    (params : Params := {}) (limits : RunLimits := RunLimits.specDefault)
+    (ffi : Expr.FfiTable := {}) (allowSealed : Bool := true)
+    (decodeLimits : DecodeLimits := {}) : Except AuthError (Authorizer × AuthDecision) := do
+  let tok ← parseToken suite rootPk tokenBytes allowSealed decodeLimits
+  let auth := (Authorizer.empty.withLimits limits).withFfi ffi
+  let auth ← auth.addToken tok
+  let auth ← auth.addCode authorizerCode params
+  pure auth.evaluate
+
+/-- One-shot convenience helper returning only the `AuthDecision`. -/
+def authorize {m : Type → Type} [Monad m] (suite : SignatureSuite m)
+    (rootPk : PublicKey) (tokenBytes : ByteArray) (authorizerCode : String)
+    (params : Params := {}) (limits : RunLimits := RunLimits.specDefault)
+    (ffi : Expr.FfiTable := {}) (allowSealed : Bool := true)
+    (decodeLimits : DecodeLimits := {}) : AuthDecision :=
+  match authorizeWithState suite rootPk tokenBytes authorizerCode params limits ffi allowSealed decodeLimits with
+  | .ok (_, dec) => dec
+  | .error e     => .deny e
 
 end Biscuit
