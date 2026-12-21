@@ -7,8 +7,9 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/obj_mac.h>
+#include <openssl/opensslv.h>
 #include <openssl/param_build.h>
-#include <stdatomic.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,17 +49,18 @@ static inline lean_obj_res mk_io_err(const char *msg) {
 
 /* ---------------- libsodium (Ed25519) ---------------- */
 
-static _Atomic int g_sodium_ready = 0;
+static pthread_once_t g_sodium_once = PTHREAD_ONCE_INIT;
+static int g_sodium_init_rc = -1;
+
+static void init_sodium_once(void) {
+    g_sodium_init_rc = (sodium_init() < 0) ? -1 : 0;
+}
 
 static int ensure_sodium(void) {
-    if (atomic_load_explicit(&g_sodium_ready, memory_order_acquire)) {
-        return 0;
-    }
-    if (sodium_init() < 0) {
+    if (pthread_once(&g_sodium_once, init_sodium_once) != 0) {
         return -1;
     }
-    atomic_store_explicit(&g_sodium_ready, 1, memory_order_release);
-    return 0;
+    return g_sodium_init_rc;
 }
 
 LEAN_EXPORT lean_obj_res biscuit_ed25519_keygen(void) {
@@ -252,7 +254,13 @@ static EVP_PKEY *ec_pkey_from_sk(const ec_curve_spec_t *spec, const uint8_t *sk_
 
 cleanup:
     EVP_PKEY_CTX_free(ctx);
-    OSSL_PARAM_free(params);
+    if (params) {
+        OSSL_PARAM *priv_param = OSSL_PARAM_locate(params, OSSL_PKEY_PARAM_PRIV_KEY);
+        if (priv_param && priv_param->data && priv_param->data_size > 0) {
+            OPENSSL_cleanse(priv_param->data, priv_param->data_size);
+        }
+        OSSL_PARAM_free(params);
+    }
     OSSL_PARAM_BLD_free(bld);
     BN_clear_free(d);
     if (!pkey) {
@@ -387,7 +395,10 @@ LEAN_EXPORT lean_obj_res biscuit_ecdsa_sign(
         goto fail;
     }
 
-    /* RFC 6979 deterministic ECDSA nonce (OpenSSL 3.2+). */
+    /* RFC 6979 deterministic ECDSA nonce (requires OpenSSL 3.2+). */
+#if !defined(OSSL_SIGNATURE_PARAM_NONCE_TYPE) || OPENSSL_VERSION_NUMBER < 0x30200000L
+#error "OpenSSL >= 3.2 with OSSL_SIGNATURE_PARAM_NONCE_TYPE is required for RFC 6979 deterministic ECDSA"
+#endif
     unsigned int nonce_type = 1;
     OSSL_PARAM sig_params[2] = {
         OSSL_PARAM_construct_uint(OSSL_SIGNATURE_PARAM_NONCE_TYPE, &nonce_type),
@@ -463,6 +474,7 @@ LEAN_EXPORT lean_obj_res biscuit_ecdsa_verify(
         return mk_except_ok(lean_box(1));
     }
     if (rc == 0) {
+        ERR_clear_error();
         return mk_except_ok(lean_box(0));
     }
     ERR_clear_error();
@@ -481,8 +493,9 @@ LEAN_EXPORT lean_obj_res biscuit_sha256(b_lean_obj_arg data_obj) {
         NULL
     );
     if (ok != 1 || out_len != 32) {
-        memset(lean_sarray_cptr(out), 0, 32);
+        lean_dec_ref(out);
         ERR_clear_error();
+        lean_internal_panic("OpenSSL EVP_Digest(SHA-256) failed");
     }
     return out;
 }
