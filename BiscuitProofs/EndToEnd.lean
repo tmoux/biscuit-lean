@@ -92,9 +92,7 @@ theorem parseToken_verify_sound {ι : Type} {spec : OracleSpec ι}
             intro hparse
             cases loopRes with
             | error _ => cases hparse
-            | ok st =>
-                cases hparse
-                rfl
+            | ok st => cases hparse; rfl
           rw [hrawEq]
           exact ⟨rfl, raw_bytes_verify_sound S rootPk bytes raw allowSealed limits hdec hver⟩
 
@@ -149,15 +147,6 @@ def decodeRawTokenOrDummy (bytes : ByteArray) (limits : DecodeLimits := {}) : Ra
   | .ok tok => tok
   | .error _ => dummyRawToken
 
-private lemma evalDist_bind_pure_bool_le {α : Type} (joint : ProbComp α) (f g : α → Bool)
-    (himp : ∀ x ∈ support joint, f x = true → g x = true) :
-    𝒟[joint >>= fun x => pure (f x)] {true} ≤ 𝒟[joint >>= fun x => pure (g x)] {true} := by
-  refine OracleComp.evalDist_bind_apply_mono_of_support joint _ _ (measurableSet_singleton true) ?_
-  intro x hx
-  cases hfx : f x with
-  | false => simp
-  | true => simp [himp x hx hfx]
-
 private lemma runWithLoggedOracle_bind_pure {ι : Type} {spec : OracleSpec ι}
     {α β : Type} (impl : QueryImpl spec ProbComp)
     (oa : OracleComp (unifSpec + spec) α) (f : α → β) :
@@ -166,6 +155,24 @@ private lemma runWithLoggedOracle_bind_pure {ι : Type} {spec : OracleSpec ι}
   simp only [OracleComp.runWithLoggedOracle, simulateQ_bind, simulateQ_pure,
     WriterT.run_bind, WriterT.run_pure, map_eq_bind_pure_comp, Function.comp_def, pure_bind]
   congr 1; funext x; simp
+
+/-- Generic lift of any `RawToken`-level winning predicate through `decodeRawToken` /
+    `decodeRawTokenOrDummy`. -/
+private lemma rawBytes_lift_advantage_le {α : Type}
+    (joint : ProbComp (α × ByteArray)) (limits : DecodeLimits)
+    (tokWin : α → RawToken → Bool)
+    (rawExp tokExp : ProbComp Bool)
+    (hRaw : rawExp = (joint >>= fun p => pure (match decodeRawToken p.2 limits with
+      | .ok tok => tokWin p.1 tok | .error _ => false)))
+    (hTok : tokExp = (joint >>= fun p => pure (tokWin p.1 (decodeRawTokenOrDummy p.2 limits)))) :
+    ProbCompRuntime.probComp.evalDist rawExp {true} ≤
+      ProbCompRuntime.probComp.evalDist tokExp {true} := by
+  rw [ProbCompRuntime.probComp_evalDist, ProbCompRuntime.probComp_evalDist, hRaw, hTok]
+  refine evalDist_bind_pure_bool_le joint _ _ fun ⟨_, bytes⟩ _ hf => ?_
+  dsimp only [decodeRawTokenOrDummy]
+  cases hdec : decodeRawToken bytes limits with
+  | error _ => simp [hdec] at hf
+  | ok tok => simpa [hdec] using hf
 
 /-! ### 2a. Raw-Byte Seal Immutability -/
 
@@ -216,31 +223,16 @@ theorem biscuit_raw_bytes_seal_immutable
     rawBytesSealAdvantage S alg rootPk prefixTok limits adv ≤
       SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
         (sealImmutabilityReduction S alg prefixTok (liftRawSealAdv limits adv)) := by
-  have hlift : rawBytesSealAdvantage S alg rootPk prefixTok limits adv ≤
-      sealImmutabilityAdvantage S alg rootPk prefixTok (liftRawSealAdv limits adv) := by
-    let joint : ProbComp (ByteArray × ByteArray) := do
-      let (pk, sk) ← (S.algOf alg).keygen
-      let sealMsg := Payload.sealPayload prefixTok.lastBlock.block ⟨alg, pk⟩ prefixTok.lastBlock.signature
-      let finalSig ← (S.algOf alg).sign pk sk sealMsg
-      let bytes' ← adv.main (encodeRawToken (makeSealedPrefix alg prefixTok pk finalSig))
-      pure (pk, bytes')
-    let f : ByteArray × ByteArray → Bool := fun t => rawBytesSealWin S alg rootPk prefixTok limits t.1 t.2
-    let g : ByteArray × ByteArray → Bool := fun t =>
-      sealImmutabilityWin S alg rootPk prefixTok t.1 (decodeRawTokenOrDummy t.2 limits)
-    have hL : rawBytesSealExperiment S alg rootPk prefixTok limits adv = (joint >>= fun t => pure (f t)) := by
-      simp [rawBytesSealExperiment, joint, f]
-    have hR : sealImmutabilityExperiment S alg rootPk prefixTok (liftRawSealAdv limits adv) =
-        (joint >>= fun t => pure (g t)) := by
-      simp [sealImmutabilityExperiment, liftRawSealAdv, joint, g]
-    rw [rawBytesSealAdvantage, sealImmutabilityAdvantage,
-      ProbCompRuntime.probComp_evalDist, ProbCompRuntime.probComp_evalDist, hL, hR]
-    refine evalDist_bind_pure_bool_le joint f g ?_
-    rintro ⟨pk, bytes'⟩ _ hf
-    dsimp only [f, g, rawBytesSealWin, decodeRawTokenOrDummy] at hf ⊢
-    cases hdec : decodeRawToken bytes' limits with
-    | error _ => simp [hdec] at hf
-    | ok tok' => simpa [hdec] using hf
-  exact hlift.trans (seal_immutability S alg rootPk prefixTok hproto (liftRawSealAdv limits adv))
+  let joint : ProbComp (ByteArray × ByteArray) := do
+    let (pk, sk) ← (S.algOf alg).keygen
+    let sealMsg := Payload.sealPayload prefixTok.lastBlock.block ⟨alg, pk⟩ prefixTok.lastBlock.signature
+    let finalSig ← (S.algOf alg).sign pk sk sealMsg
+    let bytes' ← adv.main (encodeRawToken (makeSealedPrefix alg prefixTok pk finalSig))
+    pure (pk, bytes')
+  refine (rawBytes_lift_advantage_le joint limits (sealImmutabilityWin S alg rootPk prefixTok)
+    _ _ (by simp [rawBytesSealExperiment, rawBytesSealWin, joint])
+    (by simp [sealImmutabilityExperiment, liftRawSealAdv, joint])).trans
+    (seal_immutability S alg rootPk prefixTok hproto (liftRawSealAdv limits adv))
 
 /-! ### 2b. Raw-Byte Third-Party Non-Transplantability -/
 
@@ -288,34 +280,19 @@ theorem biscuit_raw_bytes_third_party_bound
     rawBytesThirdPartyAdvantage S extAlg limits adv ≤
       SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
         (thirdPartyReduction S extAlg (liftRawThirdPartyAdv limits adv)) := by
-  have hlift : rawBytesThirdPartyAdvantage S extAlg limits adv ≤
-      thirdPartyTransplantAdvantage S extAlg (liftRawThirdPartyAdv limits adv) := by
-    let joint : ProbComp (ByteArray × PublicKey × ByteArray × Nat × QueryLog ThirdPartyOracleSpec) := do
-      let (extPk, extSk) ← (S.algOf extAlg).keygen
-      let ((rootPk, bytes', blkIdx), log) ←
-        OracleComp.runWithLoggedOracle (thirdPartyIssuerImpl S extAlg extPk extSk) (adv.main extPk)
-      pure (extPk, rootPk, bytes', blkIdx, log)
-    let f : ByteArray × PublicKey × ByteArray × Nat × QueryLog ThirdPartyOracleSpec → Bool :=
-      fun t => rawBytesThirdPartyWin S extAlg limits t.1 t.2.1 t.2.2.1 t.2.2.2.1 t.2.2.2.2
-    let g : ByteArray × PublicKey × ByteArray × Nat × QueryLog ThirdPartyOracleSpec → Bool :=
-      fun t => thirdPartyTransplantWin S extAlg t.1 t.2.1
-        (decodeRawTokenOrDummy t.2.2.1 limits) t.2.2.2.1 t.2.2.2.2
-    have hL : rawBytesThirdPartyExperiment S extAlg limits adv = (joint >>= fun t => pure (f t)) := by
-      simp [rawBytesThirdPartyExperiment, joint, f]
-    have hR : thirdPartyTransplantExperiment S extAlg (liftRawThirdPartyAdv limits adv) =
-        (joint >>= fun t => pure (g t)) := by
+  let joint : ProbComp ((ByteArray × PublicKey × Nat × QueryLog ThirdPartyOracleSpec) × ByteArray) := do
+    let (extPk, extSk) ← (S.algOf extAlg).keygen
+    let ((rootPk, bytes', blkIdx), log) ←
+      OracleComp.runWithLoggedOracle (thirdPartyIssuerImpl S extAlg extPk extSk) (adv.main extPk)
+    pure ((extPk, rootPk, blkIdx, log), bytes')
+  refine (rawBytes_lift_advantage_le joint limits
+    (fun t tok => thirdPartyTransplantWin S extAlg t.1 t.2.1 tok t.2.2.1 t.2.2.2)
+    _ _ (by simp [rawBytesThirdPartyExperiment, rawBytesThirdPartyWin, joint])
+    (by
       unfold thirdPartyTransplantExperiment liftRawThirdPartyAdv
       simp only [runWithLoggedOracle_bind_pure, map_eq_bind_pure_comp, Function.comp_def,
-        bind_assoc, pure_bind, joint, g]
-    rw [rawBytesThirdPartyAdvantage, thirdPartyTransplantAdvantage,
-      ProbCompRuntime.probComp_evalDist, ProbCompRuntime.probComp_evalDist, hL, hR]
-    refine evalDist_bind_pure_bool_le joint f g ?_
-    rintro ⟨extPk, rootPk, bytes', blkIdx, log⟩ _ hf
-    dsimp only [f, g, rawBytesThirdPartyWin, decodeRawTokenOrDummy] at hf ⊢
-    cases hdec : decodeRawToken bytes' limits with
-    | error _ => simp [hdec] at hf
-    | ok tok => simpa [hdec] using hf
-  exact hlift.trans (third_party_non_transplantable S extAlg (liftRawThirdPartyAdv limits adv))
+        bind_assoc, pure_bind, joint])).trans
+    (third_party_non_transplantable S extAlg (liftRawThirdPartyAdv limits adv))
 
 /-! ### 2c. Raw-Byte Attenuation Non-Stripping -/
 
@@ -375,39 +352,20 @@ theorem biscuit_raw_bytes_non_stripping
       SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
         (attenuationStripReduction S alg prefixTok attData nextAlg attExtSig?
           (liftRawAttStripAdv limits adv)) := by
-  have hlift : rawBytesAttStripAdvantage S alg rootPk prefixTok attData nextAlg attExtSig? limits adv ≤
-      attenuationStripAdvantage S alg rootPk prefixTok attData nextAlg attExtSig?
-        (liftRawAttStripAdv limits adv) := by
-    let joint : ProbComp (ByteArray × ByteArray × ByteArray) := do
-      let (pk, sk) ← (S.algOf alg).keygen
-      let (nextPk, nextSk) ← (S.algOf nextAlg).keygen
-      let nextKp : KeyPair := ⟨⟨nextAlg, nextPk⟩, ⟨nextAlg, nextSk⟩⟩
-      let honestMsg := Payload.blockPayloadV1 attData nextKp.publicKey
-        (some prefixTok.lastBlock.signature) (attExtSig?.map (·.signature))
-      let attSig ← (S.algOf alg).sign pk sk honestMsg
-      let bytes' ← adv.main (encodeRawToken
-        (makeAttenuatedTok alg prefixTok pk attData nextKp attExtSig? attSig))
-      pure (pk, honestMsg, bytes')
-    let f : ByteArray × ByteArray × ByteArray → Bool :=
-      fun t => rawBytesAttStripWin S alg rootPk prefixTok limits t.1 t.2.1 t.2.2
-    let g : ByteArray × ByteArray × ByteArray → Bool :=
-      fun t => attenuationStripWin S alg rootPk prefixTok t.1 t.2.1 (decodeRawTokenOrDummy t.2.2 limits)
-    have hL : rawBytesAttStripExperiment S alg rootPk prefixTok attData nextAlg attExtSig? limits adv =
-        (joint >>= fun t => pure (f t)) := by
-      simp [rawBytesAttStripExperiment, joint, f]
-    have hR : attenuationStripExperiment S alg rootPk prefixTok attData nextAlg attExtSig?
-          (liftRawAttStripAdv limits adv) =
-        (joint >>= fun t => pure (g t)) := by
-      simp [attenuationStripExperiment, liftRawAttStripAdv, joint, g]
-    rw [rawBytesAttStripAdvantage, attenuationStripAdvantage,
-      ProbCompRuntime.probComp_evalDist, ProbCompRuntime.probComp_evalDist, hL, hR]
-    refine evalDist_bind_pure_bool_le joint f g ?_
-    rintro ⟨pk, honestMsg, bytes'⟩ _ hf
-    dsimp only [f, g, rawBytesAttStripWin, decodeRawTokenOrDummy] at hf ⊢
-    cases hdec : decodeRawToken bytes' limits with
-    | error _ => simp [hdec] at hf
-    | ok tok' => simpa [hdec] using hf
-  exact hlift.trans
+  let joint : ProbComp ((ByteArray × ByteArray) × ByteArray) := do
+    let (pk, sk) ← (S.algOf alg).keygen
+    let (nextPk, nextSk) ← (S.algOf nextAlg).keygen
+    let nextKp : KeyPair := ⟨⟨nextAlg, nextPk⟩, ⟨nextAlg, nextSk⟩⟩
+    let honestMsg := Payload.blockPayloadV1 attData nextKp.publicKey
+      (some prefixTok.lastBlock.signature) (attExtSig?.map (·.signature))
+    let attSig ← (S.algOf alg).sign pk sk honestMsg
+    let bytes' ← adv.main (encodeRawToken
+      (makeAttenuatedTok alg prefixTok pk attData nextKp attExtSig? attSig))
+    pure ((pk, honestMsg), bytes')
+  refine (rawBytes_lift_advantage_le joint limits
+    (fun t tok' => attenuationStripWin S alg rootPk prefixTok t.1 t.2 tok')
+    _ _ (by simp [rawBytesAttStripExperiment, rawBytesAttStripWin, joint])
+    (by simp [attenuationStripExperiment, liftRawAttStripAdv, joint])).trans
     (attenuation_non_stripping S alg rootPk prefixTok attData nextAlg attExtSig?
       hSignFromSk (liftRawAttStripAdv limits adv))
 
@@ -461,40 +419,16 @@ theorem biscuit_raw_bytes_unforgeable
       (L + 1 : ℝ≥0∞) *
         SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
           (chainReduction S alg L blockDatas (liftRawChainForgeAdv limits adv)) := by
-  have hlift : rawBytesChainForgeAdvantage S alg L blockDatas limits adv ≤
-      chainForgeAdvantage S alg L blockDatas (liftRawChainForgeAdv limits adv) := by
-    let joint : ProbComp ((Fin (L + 2) → ByteArray × ByteArray) ×
-        (Fin (L + 1) → ByteArray × Signature) × ByteArray) := do
-      let keys ← sampleKeyVec (L + 2) (S.algOf alg).keygen
-      let (honestTok, pairs) ← buildChainPrefix S alg L blockDatas keys L (Nat.le_refl L)
-      let bytes' ← adv.main (keys ⟨0, by omega⟩).1 (encodeRawToken honestTok)
-      pure (keys, pairs, bytes')
-    let f : (Fin (L + 2) → ByteArray × ByteArray) ×
-        (Fin (L + 1) → ByteArray × Signature) × ByteArray → Bool :=
-      fun t => rawBytesChainForgeWin S alg L limits t.1 t.2.1 t.2.2
-    let g : (Fin (L + 2) → ByteArray × ByteArray) ×
-        (Fin (L + 1) → ByteArray × Signature) × ByteArray → Bool :=
-      fun t => decide (∃ k : Fin (L + 1),
-        chainForgeAt S alg L t.1 t.2.1 (decodeRawTokenOrDummy t.2.2 limits) k = true)
-    have hL : rawBytesChainForgeExperiment S alg L blockDatas limits adv =
-        (joint >>= fun t => pure (f t)) := by
-      simp [rawBytesChainForgeExperiment, joint, f]
-    have hR : chainForgeExperiment S alg L blockDatas (liftRawChainForgeAdv limits adv) =
-        (joint >>= fun t => pure (g t)) := by
-      simp [chainForgeExperiment, liftRawChainForgeAdv, joint, g]
-    rw [rawBytesChainForgeAdvantage, chainForgeAdvantage,
-      ProbCompRuntime.probComp_evalDist, ProbCompRuntime.probComp_evalDist, hL, hR]
-    refine evalDist_bind_pure_bool_le joint f g ?_
-    rintro ⟨keys, pairs, bytes'⟩ _ hf
-    dsimp only [f, g, rawBytesChainForgeWin] at hf ⊢
-    rw [decide_eq_true_eq]
-    dsimp only [decodeRawTokenOrDummy]
-    cases hdec : decodeRawToken bytes' limits with
-    | error _ => simp [hdec] at hf
-    | ok tok' =>
-        simp only [hdec, decide_eq_true_eq] at hf
-        exact hf
-  exact hlift.trans
+  let joint : ProbComp (((Fin (L + 2) → ByteArray × ByteArray) ×
+      (Fin (L + 1) → ByteArray × Signature)) × ByteArray) := do
+    let keys ← sampleKeyVec (L + 2) (S.algOf alg).keygen
+    let (honestTok, pairs) ← buildChainPrefix S alg L blockDatas keys L (Nat.le_refl L)
+    let bytes' ← adv.main (keys ⟨0, by omega⟩).1 (encodeRawToken honestTok)
+    pure ((keys, pairs), bytes')
+  refine (rawBytes_lift_advantage_le joint limits
+    (fun t tok' => decide (∃ k : Fin (L + 1), chainForgeAt S alg L t.1 t.2 tok' k = true))
+    _ _ (by simp [rawBytesChainForgeExperiment, rawBytesChainForgeWin, joint])
+    (by simp [chainForgeExperiment, liftRawChainForgeAdv, joint])).trans
     (chain_euf_cma_unforgeable S alg L blockDatas (liftRawChainForgeAdv limits adv))
 
 end RawBytesSecurity
