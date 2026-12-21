@@ -417,6 +417,8 @@ noncomputable def rawBytesChainForgeAdvantage (S : DeterministicSuite unifSpec) 
 theorem biscuit_raw_bytes_unforgeable
     (S : DeterministicSuite unifSpec) (alg : Algorithm) (L : ℕ)
     (blockDatas : Fin (L + 1) → ByteArray) (limits : DecodeLimits)
+    (hSignFromSk : ∀ pk sk, S.publicOfSk alg sk = pk →
+      ∀ msg σ, σ ∈ support ((S.algOf alg).sign pk sk msg) → S.verifyFn alg pk msg σ = true)
     (adv : RawBytesChainForgeAdversary) :
     rawBytesChainForgeAdvantage S alg L blockDatas limits adv ≤
       (L + 1 : ℝ≥0∞) *
@@ -432,7 +434,7 @@ theorem biscuit_raw_bytes_unforgeable
     (fun t tok' => decide (∃ k : Fin (L + 1), chainForgeAt S alg L t.1 t.2 tok' k = true))
     _ _ (by simp [rawBytesChainForgeExperiment, rawBytesChainForgeWin, joint])
     (by simp [chainForgeExperiment, liftRawChainForgeAdv, joint])).trans
-    (chain_euf_cma_unforgeable S alg L blockDatas (liftRawChainForgeAdv limits adv))
+    (chain_euf_cma_unforgeable S alg L blockDatas hSignFromSk (liftRawChainForgeAdv limits adv))
 
 end RawBytesSecurity
 
@@ -812,28 +814,25 @@ private theorem addTokenBlocksLoop_extends :
       rcases h with ⟨rfl, rfl⟩
       exact ⟨SymbolTableExtends.refl _, #[], by simp⟩
   | blk :: restBlks, sbs, i, tokenSt, dstSt, acc, dstSt', out, h => by
+      have hstep : ∀ (extKey : Option PublicKey) (restSbs : List SignedBlock),
+          (do
+            let (nextTokenSt, dstSt1, remapped) ← Authorizer.addTokenBlockStep i blk extKey tokenSt dstSt
+            Authorizer.addTokenBlocksLoop (i + 1) restBlks restSbs nextTokenSt dstSt1 (acc.push remapped)) = .ok (dstSt', out) →
+          SymbolTableExtends dstSt dstSt' ∧ ∃ suffix : Array LoadedBlock, out = acc ++ suffix := by
+        intro extKey restSbs hs
+        simp only [Bind.bind, Except.bind] at hs
+        cases hst : Authorizer.addTokenBlockStep i blk extKey tokenSt dstSt with
+        | error _ => rw [hst] at hs; cases hs
+        | ok res =>
+            rw [hst] at hs; dsimp only at hs
+            have hext1 := addTokenBlockStep_extends i blk extKey tokenSt dstSt res.1 res.2.1 res.2.2 hst
+            obtain ⟨hext2, suf, hsuf⟩ := addTokenBlocksLoop_extends restBlks restSbs (i + 1)
+              res.1 res.2.1 (acc.push res.2.2) dstSt' out hs
+            exact ⟨hext1.trans hext2, #[res.2.2] ++ suf, by rw [hsuf]; exact Array.ext' (by simp)⟩
       unfold Authorizer.addTokenBlocksLoop at h
       cases sbs with
-      | nil =>
-          simp only [Bind.bind, Except.bind] at h
-          cases hst : Authorizer.addTokenBlockStep i blk none tokenSt dstSt with
-          | error _ => rw [hst] at h; cases h
-          | ok res =>
-              rw [hst] at h; dsimp only at h
-              have hext1 := addTokenBlockStep_extends i blk none tokenSt dstSt res.1 res.2.1 res.2.2 hst
-              obtain ⟨hext2, suf, hsuf⟩ := addTokenBlocksLoop_extends restBlks [] (i + 1)
-                res.1 res.2.1 (acc.push res.2.2) dstSt' out h
-              exact ⟨hext1.trans hext2, #[res.2.2] ++ suf, by rw [hsuf]; exact Array.ext' (by simp)⟩
-      | cons sb more =>
-          simp only [Bind.bind, Except.bind] at h
-          cases hst : Authorizer.addTokenBlockStep i blk (sb.externalSignature.map (·.publicKey)) tokenSt dstSt with
-          | error _ => rw [hst] at h; cases h
-          | ok res =>
-              rw [hst] at h; dsimp only at h
-              have hext1 := addTokenBlockStep_extends i blk _ tokenSt dstSt res.1 res.2.1 res.2.2 hst
-              obtain ⟨hext2, suf, hsuf⟩ := addTokenBlocksLoop_extends restBlks more (i + 1)
-                res.1 res.2.1 (acc.push res.2.2) dstSt' out h
-              exact ⟨hext1.trans hext2, #[res.2.2] ++ suf, by rw [hsuf]; exact Array.ext' (by simp)⟩
+      | nil => exact hstep none [] h
+      | cons sb more => exact hstep (sb.externalSignature.map (·.publicKey)) more h
 
 /-- Loading an honest single-block authority `authBlk` into `auth0`. -/
 def loadAuthorityBlock (auth0 : Authorizer) (authBlk : Protobuf.Block) :
@@ -1188,18 +1187,7 @@ theorem parseToken_same_authority_implies_honest_allow {ι : Type} {spec : Oracl
     have hstEq : authHonest.initWorld.steps = 0 := by
       unfold Authorizer.initWorld
       simp only [hhonestTb, ← Array.foldl_toList, List.foldl_cons, List.foldl_nil]
-      have haddSteps : ∀ (w : World) (orig : Origin) (fs : Array Fact), (w.addFacts orig fs).steps = w.steps := by
-        intro w orig fs; unfold World.addFacts; rw [← Array.foldl_toList]
-        suffices ∀ (l : List Fact) (a : World), (l.foldl (init := a) fun x f => x.addFact orig f).steps = a.steps from
-          this fs.toList w
-        intro l; induction l with
-        | nil => intro a; rfl
-        | cons f rest ih =>
-            intro a; simp only [List.foldl_cons]
-            have hf : (a.addFact orig f).steps = a.steps := by
-              unfold World.addFact World.addTaggedFact; dsimp only; split <;> rfl
-            exact (ih _).trans hf
-      rw [haddSteps, haddSteps, hhonestWorld]
+      rw [addFacts_preserves_steps, addFacts_preserves_steps, hhonestWorld]
     rw [hstEq, hhonestLim]; exact hcap
   -- Step 5 (`Monotonicity.attenuation_monotonicity_multi`): strip all attenuation blocks `1..m`
   have hAuth' : AuthorizesScoped auth'.initWorld auth'.allScopedRules auth'.allScopedChecks
@@ -1300,6 +1288,8 @@ theorem biscuit_end_to_end_authorization_unforgeable
     (hsyms : AuthorizerSymsResolved authHonest)
     (hffi : FfiSymsOk authHonest.symbols auth0.ffi)
     (hdeny : ∀ idx, authHonest.authorize ≠ .allow idx)
+    (hSignFromSk : ∀ pk sk, S.publicOfSk alg sk = pk →
+      ∀ msg σ, σ ∈ support ((S.algOf alg).sign pk sk msg) → S.verifyFn alg pk msg σ = true)
     (adv : RawBytesChainForgeAdversary) :
     rawBytesAuthEscalationAdvantage S alg authData auth0 allowSealed decodeLimits adv ≤
       SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
@@ -1358,7 +1348,7 @@ theorem biscuit_end_to_end_authorization_unforgeable
           authData authBlk auth0 authHonest allowSealed decodeLimits bytes' tok' auth' idx
           hdecAuth hnoAlg hloadHonest hcap hscoped hsyms hffi hparse hmsgEq hadd hallow)
         (hdeny idx)
-  have hchain := biscuit_raw_bytes_unforgeable S alg 0 (fun _ => authData) decodeLimits adv
+  have hchain := biscuit_raw_bytes_unforgeable S alg 0 (fun _ => authData) decodeLimits hSignFromSk adv
   simp only [Nat.cast_zero, zero_add, one_mul] at hchain
   exact hle.trans hchain
 

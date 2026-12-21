@@ -252,6 +252,20 @@ theorem trustedSlice_addFact_attenuation (w : World) (k : Nat) (hk : k ≥ 1) (f
         ((mem_canonicalizeOrigins_iff (.block k) #[.block k]).mpr (by simp))
     simp [hnot]
 
+/-- Adding any array of base facts preserves `World.steps`. -/
+theorem addFacts_preserves_steps (w : World) (orig : Origin) (fs : Array Fact) :
+    (w.addFacts orig fs).steps = w.steps := by
+  unfold World.addFacts; rw [← Array.foldl_toList]
+  suffices h : ∀ (l : List Fact) (a : World),
+      (l.foldl (fun x f => x.addFact orig f) a).steps = a.steps from h fs.toList w
+  intro l; induction l with
+  | nil => intro _; rfl
+  | cons f rest ih =>
+      intro a; simp only [List.foldl_cons]
+      have hf : (a.addFact orig f).steps = a.steps := by
+        unfold World.addFact World.addTaggedFact; dsimp only; split <;> rfl
+      exact (ih _).trans hf
+
 /-- Adding any array of base facts from an attenuation block `k ≥ 1` preserves the authority-trusted slice,
     does not shrink `facts.size`, and preserves `steps` and `iterations`. -/
 theorem trustedSlice_addFacts_attenuation (w : World) (k : Nat) (hk : k ≥ 1) (fs : Array Fact) :

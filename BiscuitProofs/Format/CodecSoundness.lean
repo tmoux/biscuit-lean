@@ -134,47 +134,20 @@ private theorem skipField_prefix {buf₁ buf₂ : ByteArray}
       intro fn wt pos endPos₁ endPos₂ next hend h
       cases wt with
       | varint =>
-          unfold skipField at h ⊢; simp only [Bind.bind, Except.bind] at h ⊢
-          cases hv : decodeVarint buf₁ pos with
-          | error _ => rw [hv] at h; cases h
-          | ok p =>
-              rw [hv] at h; rw [decodeVarint_prefix hle hagree pos p.1 p.2 hv]
-              dsimp only at h ⊢
-              split at h
-              · cases h
-              · rename_i hle1
-                have hle2 : ¬ (p.2 > endPos₂) := by omega
-                simp only [hle2, ↓reduceIte]; exact h
+          have h' := ih fn .varint pos endPos₁ endPos₂ next hend (by unfold skipField at h ⊢; exact h)
+          unfold skipField at h' ⊢; exact h'
       | fixed64 =>
-          unfold skipField at h ⊢
-          split at h
-          · rename_i hok
-            have hok2 : (pos ≤ endPos₂ && 8 ≤ endPos₂ - pos) = true := by
-              simp only [Bool.and_eq_true, decide_eq_true_eq] at hok ⊢; omega
-            simp only [hok2, ↓reduceIte]; exact h
-          · cases h
+          have h' := ih fn .fixed64 pos endPos₁ endPos₂ next hend (by unfold skipField at h ⊢; exact h)
+          unfold skipField at h' ⊢; exact h'
       | lengthDelimited =>
-          unfold skipField at h ⊢; simp only [Bind.bind, Except.bind] at h ⊢
-          cases hv : decodeVarint buf₁ pos with
-          | error _ => rw [hv] at h; cases h
-          | ok p =>
-              rw [hv] at h; rw [decodeVarint_prefix hle hagree pos p.1 p.2 hv]
-              dsimp only at h ⊢
-              split at h
-              · rename_i hok
-                have hok2 : (p.2 ≤ endPos₂ && p.1.toNat ≤ endPos₂ - p.2) = true := by
-                  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok ⊢; omega
-                simp only [hok2, ↓reduceIte]; exact h
-              · cases h
+          have h' := ih fn .lengthDelimited pos endPos₁ endPos₂ next hend (by unfold skipField at h ⊢; exact h)
+          unfold skipField at h' ⊢; exact h'
       | fixed32 =>
-          unfold skipField at h ⊢
-          split at h
-          · rename_i hok
-            have hok2 : (pos ≤ endPos₂ && 4 ≤ endPos₂ - pos) = true := by
-              simp only [Bool.and_eq_true, decide_eq_true_eq] at hok ⊢; omega
-            simp only [hok2, ↓reduceIte]; exact h
-          · cases h
-      | endGroup => simp [skipField, throw, throwThe, MonadExceptOf.throw] at h
+          have h' := ih fn .fixed32 pos endPos₁ endPos₂ next hend (by unfold skipField at h ⊢; exact h)
+          unfold skipField at h' ⊢; exact h'
+      | endGroup =>
+          have h' := ih fn .endGroup pos endPos₁ endPos₂ next hend (by unfold skipField at h ⊢; exact h)
+          unfold skipField at h' ⊢; exact h'
       | startGroup =>
           unfold skipField at h ⊢
           suffices hloop : ∀ (f₁ f₂ cur : Nat),
@@ -407,119 +380,61 @@ private theorem decodeBlockStep_nextPos {buf₁ buf₂ : ByteArray}
                 rw [← hs1.2, ← hs2.2]
               · cases hs2
             · cases hs1
+  have hbind : ∀ {α : Type} {m₁ m₂ : Except DecodeError (α × Nat)} {f₁ f₂ : α × Nat → Block},
+      (m₁ >>= fun p => pure (f₁ p, p.2)) = .ok (b₁, next₁) →
+      (m₂ >>= fun p => pure (f₂ p, p.2)) = .ok (b₂, next₂) →
+      (∀ a₁ a₂ n₁ n₂, m₁ = .ok (a₁, n₁) → m₂ = .ok (a₂, n₂) → n₁ = n₂) → next₁ = next₂ := by
+    intro α m₁ m₂ f₁ f₂ hm1 hm2 hpos
+    simp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at hm1 hm2
+    cases h₁ : m₁ with
+    | error _ => rw [h₁] at hm1; cases hm1
+    | ok p1 =>
+        cases h₂ : m₂ with
+        | error _ => rw [h₂] at hm2; cases hm2
+        | ok p2 =>
+            rw [h₁] at hm1; rw [h₂] at hm2
+            simp only [Except.ok.injEq, Prod.mk.injEq] at hm1 hm2
+            have := hpos p1.1 p2.1 p1.2 p2.2 h₁ h₂; omega
   split at h1
-  · simp only [Bind.bind, Except.bind] at h1 h2
-    cases hs1 : decodeStringField buf₁ 1 wt cur endPos₁ with
-    | error _ => rw [hs1] at h1; cases h1
-    | ok p1 =>
-        cases hs2 : decodeStringField buf₂ 1 wt cur endPos₂ with
-        | error _ => rw [hs2] at h2; cases h2
-        | ok p2 =>
-            rw [hs1] at h1; rw [hs2] at h2
-            simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h1 h2
-            have := hstr hs1 hs2; omega
-  · simp only [Bind.bind, Except.bind] at h1 h2
-    cases hs1 : decodeStringField buf₁ 2 wt cur endPos₁ with
-    | error _ => rw [hs1] at h1; cases h1
-    | ok p1 =>
-        cases hs2 : decodeStringField buf₂ 2 wt cur endPos₂ with
-        | error _ => rw [hs2] at h2; cases h2
-        | ok p2 =>
-            rw [hs1] at h1; rw [hs2] at h2
-            simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h1 h2
-            have := hstr hs1 hs2; omega
-  · simp only [Bind.bind, Except.bind] at h1 h2
-    cases hs1 : decodeUInt32Field buf₁ 3 wt cur endPos₁ with
-    | error _ => rw [hs1] at h1; cases h1
-    | ok p1 =>
-        cases hs2 : decodeUInt32Field buf₂ 3 wt cur endPos₂ with
-        | error _ => rw [hs2] at h2; cases h2
-        | ok p2 =>
-            rw [hs1] at h1; rw [hs2] at h2
-            simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h1 h2
-            unfold decodeUInt32Field expectWireType decodeUInt32 at hs1 hs2
-            cases hwt : (WireType.varint == wt) with
-            | false => simp [hwt, Bind.bind, Except.bind] at hs1
-            | true =>
-                simp only [hwt, ↓reduceIte, Bind.bind, Except.bind] at hs1 hs2
-                cases hv : decodeVarint buf₁ cur with
-                | error _ => rw [hv] at hs1; cases hs1
-                | ok q =>
-                    rw [hv] at hs1; rw [decodeVarint_prefix hle hagree cur q.1 q.2 hv] at hs2
-                    dsimp only at hs1 hs2
-                    split at hs1
-                    · cases hs1
-                    · rename_i hle1
-                      simp only [hle1] at hs2
-                      simp only [Pure.pure, Except.pure] at hs1 hs2
-                      split at hs1
-                      · cases hs1
-                      · split at hs2
-                        · cases hs2
-                        · have hp1 := congrArg Prod.snd (Except.ok.inj hs1)
-                          have hp2 := congrArg Prod.snd (Except.ok.inj hs2)
-                          omega
-  · simp only [Bind.bind, Except.bind] at h1 h2
-    cases hs1 : decodeSubmessage buf₁ 4 wt cur endPos₁ (decodeFactSlice d₁) with
-    | error _ => rw [hs1] at h1; cases h1
-    | ok p1 =>
-        cases hs2 : decodeSubmessage buf₂ 4 wt cur endPos₂ (decodeFactSlice d₂) with
-        | error _ => rw [hs2] at h2; cases h2
-        | ok p2 =>
-            rw [hs1] at h1; rw [hs2] at h2
-            simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h1 h2
-            have := hsub hs1 hs2; omega
-  · simp only [Bind.bind, Except.bind] at h1 h2
-    cases hs1 : decodeSubmessage buf₁ 5 wt cur endPos₁ (decodeRuleSlice d₁) with
-    | error _ => rw [hs1] at h1; cases h1
-    | ok p1 =>
-        cases hs2 : decodeSubmessage buf₂ 5 wt cur endPos₂ (decodeRuleSlice d₂) with
-        | error _ => rw [hs2] at h2; cases h2
-        | ok p2 =>
-            rw [hs1] at h1; rw [hs2] at h2
-            simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h1 h2
-            have := hsub hs1 hs2; omega
-  · simp only [Bind.bind, Except.bind] at h1 h2
-    cases hs1 : decodeSubmessage buf₁ 6 wt cur endPos₁ (decodeCheckSlice d₁) with
-    | error _ => rw [hs1] at h1; cases h1
-    | ok p1 =>
-        cases hs2 : decodeSubmessage buf₂ 6 wt cur endPos₂ (decodeCheckSlice d₂) with
-        | error _ => rw [hs2] at h2; cases h2
-        | ok p2 =>
-            rw [hs1] at h1; rw [hs2] at h2
-            simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h1 h2
-            have := hsub hs1 hs2; omega
-  · simp only [Bind.bind, Except.bind] at h1 h2
-    cases hs1 : decodeSubmessage buf₁ 7 wt cur endPos₁ (decodeScopeSlice d₁) with
-    | error _ => rw [hs1] at h1; cases h1
-    | ok p1 =>
-        cases hs2 : decodeSubmessage buf₂ 7 wt cur endPos₂ (decodeScopeSlice d₂) with
-        | error _ => rw [hs2] at h2; cases h2
-        | ok p2 =>
-            rw [hs1] at h1; rw [hs2] at h2
-            simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h1 h2
-            have := hsub hs1 hs2; omega
-  · simp only [Bind.bind, Except.bind] at h1 h2
-    cases hs1 : decodeSubmessage buf₁ 8 wt cur endPos₁ (decodePublicKeySlice d₁) with
-    | error _ => rw [hs1] at h1; cases h1
-    | ok p1 =>
-        cases hs2 : decodeSubmessage buf₂ 8 wt cur endPos₂ (decodePublicKeySlice d₂) with
-        | error _ => rw [hs2] at h2; cases h2
-        | ok p2 =>
-            rw [hs1] at h1; rw [hs2] at h2
-            simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h1 h2
-            have := hsub hs1 hs2; omega
+  · simp only at h1 h2; exact hbind h1 h2 (fun _ _ _ _ => hstr)
+  · simp only at h1 h2; exact hbind h1 h2 (fun _ _ _ _ => hstr)
+  · simp only at h1 h2; exact hbind h1 h2 (fun a₁ a₂ n₁ n₂ hs1 hs2 => by
+      unfold decodeUInt32Field expectWireType decodeUInt32 at hs1 hs2
+      cases hwt : (WireType.varint == wt) with
+      | false => simp [hwt, Bind.bind, Except.bind] at hs1
+      | true =>
+          simp only [hwt, ↓reduceIte, Bind.bind, Except.bind, Pure.pure, Except.pure] at hs1 hs2
+          cases hv : decodeVarint buf₁ cur with
+          | error _ => rw [hv] at hs1; cases hs1
+          | ok q =>
+              rw [hv] at hs1; rw [decodeVarint_prefix hle hagree cur q.1 q.2 hv] at hs2
+              dsimp only at hs1 hs2
+              by_cases hov : q.1 > 0xFFFFFFFF
+              · simp [hov] at hs1
+              · simp only [hov, ↓reduceIte] at hs1 hs2
+                split at hs1
+                · cases hs1
+                · split at hs2
+                  · cases hs2
+                  · have hp1 := congrArg Prod.snd (Except.ok.inj hs1)
+                    have hp2 := congrArg Prod.snd (Except.ok.inj hs2)
+                    exact hp1.symm.trans hp2)
+  · simp only at h1 h2; exact hbind h1 h2 (fun _ _ _ _ => hsub)
+  · simp only at h1 h2; exact hbind h1 h2 (fun _ _ _ _ => hsub)
+  · simp only at h1 h2; exact hbind h1 h2 (fun _ _ _ _ => hsub)
+  · simp only at h1 h2; exact hbind h1 h2 (fun _ _ _ _ => hsub)
+  · simp only at h1 h2; exact hbind h1 h2 (fun _ _ _ _ => hsub)
   · simp only [Bind.bind, Except.bind] at h1 h2
     cases hs1 : skipField d₁ buf₁ fn wt cur endPos₁ with
     | error _ => rw [hs1] at h1; cases h1
-    | ok n1 =>
+    | ok m1 =>
         cases hs2 : skipField d₂ buf₂ fn wt cur endPos₂ with
         | error _ => rw [hs2] at h2; cases h2
-        | ok n2 =>
+        | ok m2 =>
             rw [hs1] at h1; rw [hs2] at h2
             simp only [Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h1 h2
-            have h12 := skipField_prefix hle hagree d₁ fn wt cur endPos₁ endPos₂ n1 hend hs1
-            have := skipField_depth_indep buf₂ d₁ d₂ fn wt cur endPos₂ n1 n2 h12 hs2
+            have h12 := skipField_prefix hle hagree d₁ fn wt cur endPos₁ endPos₂ m1 hend hs1
+            have := skipField_depth_indep buf₂ d₁ d₂ fn wt cur endPos₂ m1 m2 h12 hs2
             omega
 
 /-- No valid Protobuf `Block` encoding `d₂` can extend another valid Protobuf `Block` encoding `d₁`
@@ -590,23 +505,12 @@ theorem decodeBlock_not_append_zero (d₁ d₂ : ByteArray) (lim₁ lim₂ : Dec
                   · simp [hge] at hl1
               | succ f₁' ih =>
                   intro f₂ cur acc₁ acc₂ hl1 hl2
-                  unfold decodeFieldsLoop at hl1
                   by_cases hge : cur ≥ d₁.size
-                  · simp only [hge, ↓reduceIte] at hl1
-                    split at hl1
-                    · rename_i heqc; simp only [beq_iff_eq] at heqc; subst heqc
-                      unfold decodeFieldsLoop at hl2
-                      have hng2 : ¬ (d₁.size ≥ d₂.size) := by omega
-                      simp only [hng2, ↓reduceIte] at hl2
-                      cases f₂ with
-                      | zero => cases hl2
-                      | succ f₂' =>
-                          dsimp only at hl2
-                          rw [decodeTag_zero_byte hlt hzero] at hl2; cases hl2
-                    · cases hl1
-                  · simp only [hge, ↓reduceIte] at hl1
-                    unfold decodeFieldsLoop at hl2
+                  · exact ih f₂ cur acc₁ acc₂ (by
+                      unfold decodeFieldsLoop at hl1 ⊢; simp only [hge, ↓reduceIte] at hl1 ⊢; exact hl1) hl2
+                  · unfold decodeFieldsLoop at hl1 hl2
                     have hng2 : ¬ (cur ≥ d₂.size) := by omega
+                    simp only [hge, ↓reduceIte] at hl1
                     simp only [hng2, ↓reduceIte] at hl2
                     cases f₂ with
                     | zero => cases hl2

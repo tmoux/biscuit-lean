@@ -902,75 +902,105 @@ private theorem evalOps_step_symbolTable_eq {st₁ st₂ : SymbolTable}
                         ∀ v ∈ out, ValueSymsOk st₁ v :=
                     fun r s2 hr => iho (r :: stack') bindings s2 hrest
                       (fun x hx => (List.mem_cons.mp hx).elim (fun h => h ▸ hr) (hst' x)) hb
+                  have hlazyShort : ∀ (bv : Bool) (tag : String) (ps : Array UInt32),
+                      let f (st : SymbolTable) : EvalM (List Value) :=
+                        if ps.isEmpty = true then do
+                          let r ← pure (.bool bv)
+                          evalOpsAux depth rest (r :: stack') bindings st ffi maxSteps
+                        else do
+                          let r ← throw (.typeMismatch tag)
+                          evalOpsAux depth rest (r :: stack') bindings st ffi maxSteps
+                      (f st₁).run.run s1 = (f st₂).run.run s1 ∧
+                      ∀ out s', (f st₁).run.run s1 = (.ok out, s') → ∀ v ∈ out, ValueSymsOk st₁ v := by
+                    intro bv tag ps
+                    dsimp only; split
+                    · rw [esM_pure_bind, esM_pure_bind]; exact hcont (.bool bv) s1 (by simp [ValueSymsOk])
+                    · exact esM_eq_throw_bind
+                  have hlazyEval : ∀ (tag : String) (ps : Array UInt32) (bodyOps : Array Op),
+                      ValueSymsOk st₁ (.closure ps bodyOps) →
+                      let f (st : SymbolTable) : EvalM (List Value) :=
+                        if (!ps.isEmpty) = true then do
+                          let r ← throw (.typeMismatch tag)
+                          evalOpsAux depth rest (r :: stack') bindings st ffi maxSteps
+                        else do
+                          let v ← applyClosureAux depth ps bodyOps #[] bindings st ffi maxSteps
+                          match v with
+                          | .bool b2 => do
+                              let r ← pure (.bool b2)
+                              evalOpsAux depth rest (r :: stack') bindings st ffi maxSteps
+                          | _ => do
+                              let r ← throw (.typeMismatch tag)
+                              evalOpsAux depth rest (r :: stack') bindings st ffi maxSteps
+                      (f st₁).run.run s1 = (f st₂).run.run s1 ∧
+                      ∀ out s', (f st₁).run.run s1 = (.ok out, s') → ∀ v ∈ out, ValueSymsOk st₁ v := by
+                    intro tag ps bodyOps hcl
+                    dsimp only; split
+                    · exact esM_eq_throw_bind
+                    · refine esM_eq_bind (happly ps bodyOps #[] bindings s1
+                        (by simpa [ValueSymsOk] using hcl) (by simp) hb) fun v s2 _ => ?_
+                      cases v with
+                      | bool b2 =>
+                          dsimp only; rw [esM_pure_bind, esM_pure_bind]
+                          exact hcont (.bool b2) s2 (by simp [ValueSymsOk])
+                      | _ => exact esM_eq_throw_bind
+                  have hquantOp : ∀ (isAll : Bool) (tag : String) (rv : Value),
+                      ValueSymsOk st₁ rv →
+                      let f (st : SymbolTable) : EvalM (List Value) :=
+                        match rv with
+                        | .closure ps bodyOps =>
+                            if (ps.size != 1) = true then do
+                              let r ← throw (.typeMismatch tag)
+                              evalOpsAux depth rest (r :: stack') bindings st ffi maxSteps
+                            else do
+                              let items ← quantifierItems isAll lhs
+                              let r ← evalQuantifierLoop isAll depth items ps bodyOps bindings st ffi maxSteps
+                              evalOpsAux depth rest (r :: stack') bindings st ffi maxSteps
+                        | _ => do
+                            let r ← throw (.typeMismatch tag)
+                            evalOpsAux depth rest (r :: stack') bindings st ffi maxSteps
+                      (f st₁).run.run s1 = (f st₂).run.run s1 ∧
+                      ∀ out s', (f st₁).run.run s1 = (.ok out, s') → ∀ v ∈ out, ValueSymsOk st₁ v := by
+                    intro isAll tag rv hrv
+                    dsimp only
+                    cases rv
+                    all_goals try exact esM_eq_throw_bind
+                    rename_i ps bodyOps
+                    dsimp only; split
+                    · exact esM_eq_throw_bind
+                    · refine esM_eq_bind (P := fun items => ∀ x ∈ items, ValueSymsOk st₁ x)
+                        ⟨rfl, fun items s2 hq => quantifierItems_symsOk st₁ isAll lhs hlhs s1 s2 items hq⟩
+                        fun items s2 hit =>
+                          esM_eq_bind (hquant isAll items ps bodyOps bindings s2
+                            (by simpa [ValueSymsOk] using hrv) hit hb) hcont
                   cases hb_eq : b with
                   | lazyAnd =>
                       cases lhs with
                       | bool bv =>
-                          cases bv
-                          · cases rhs with
-                            | closure ps _ =>
-                                dsimp only; split
-                                · rw [esM_pure_bind, esM_pure_bind]; exact hcont (.bool false) s1 (by simp [ValueSymsOk])
-                                · exact esM_eq_throw_bind
-                            | _ => dsimp only; exact esM_eq_throw_bind
-                          · cases rhs with
-                            | closure ps bodyOps =>
-                                dsimp only; split
-                                · exact esM_eq_throw_bind
-                                · refine esM_eq_bind (happly ps bodyOps #[] bindings s1
-                                      (by simpa [ValueSymsOk] using hrhs) (by simp) hb) fun v s2 _ => ?_
-                                  cases v with
-                                  | bool b2 =>
-                                      dsimp only; rw [esM_pure_bind, esM_pure_bind]
-                                      exact hcont (.bool b2) s2 (by simp [ValueSymsOk])
-                                  | _ => exact esM_eq_throw_bind
-                            | _ => dsimp only; exact esM_eq_throw_bind
+                          cases bv with
+                          | false =>
+                              cases rhs with
+                              | closure ps _ => dsimp only; exact hlazyShort false "lazyAnd" ps
+                              | _ => dsimp only; exact esM_eq_throw_bind
+                          | true =>
+                              cases rhs with
+                              | closure ps bodyOps => dsimp only; exact hlazyEval "lazyAnd" ps bodyOps hrhs
+                              | _ => dsimp only; exact esM_eq_throw_bind
                       | _ => dsimp only; exact esM_eq_throw_bind
                   | lazyOr =>
                       cases lhs with
                       | bool bv =>
-                          cases bv
-                          · cases rhs with
-                            | closure ps bodyOps =>
-                                dsimp only; split
-                                · exact esM_eq_throw_bind
-                                · refine esM_eq_bind (happly ps bodyOps #[] bindings s1
-                                      (by simpa [ValueSymsOk] using hrhs) (by simp) hb) fun v s2 _ => ?_
-                                  cases v with
-                                  | bool b2 =>
-                                      dsimp only; rw [esM_pure_bind, esM_pure_bind]
-                                      exact hcont (.bool b2) s2 (by simp [ValueSymsOk])
-                                  | _ => exact esM_eq_throw_bind
-                            | _ => dsimp only; exact esM_eq_throw_bind
-                          · cases rhs with
-                            | closure ps _ =>
-                                dsimp only; split
-                                · rw [esM_pure_bind, esM_pure_bind]; exact hcont (.bool true) s1 (by simp [ValueSymsOk])
-                                · exact esM_eq_throw_bind
-                            | _ => dsimp only; exact esM_eq_throw_bind
+                          cases bv with
+                          | false =>
+                              cases rhs with
+                              | closure ps bodyOps => dsimp only; exact hlazyEval "lazyOr" ps bodyOps hrhs
+                              | _ => dsimp only; exact esM_eq_throw_bind
+                          | true =>
+                              cases rhs with
+                              | closure ps _ => dsimp only; exact hlazyShort true "lazyOr" ps
+                              | _ => dsimp only; exact esM_eq_throw_bind
                       | _ => dsimp only; exact esM_eq_throw_bind
-                  | all =>
-                      cases rhs
-                      all_goals try exact esM_eq_throw_bind
-                      rename_i ps bodyOps
-                      dsimp only; split
-                      · exact esM_eq_throw_bind
-                      · refine esM_eq_bind (P := fun items => ∀ x ∈ items, ValueSymsOk st₁ x)
-                            ⟨rfl, fun items s2 hq => quantifierItems_symsOk st₁ true lhs hlhs s1 s2 items hq⟩
-                            fun items s2 hit =>
-                              esM_eq_bind (hquant true items ps bodyOps bindings s2
-                                (by simpa [ValueSymsOk] using hrhs) hit hb) hcont
-                  | any =>
-                      cases rhs
-                      all_goals try exact esM_eq_throw_bind
-                      rename_i ps bodyOps
-                      dsimp only; split
-                      · exact esM_eq_throw_bind
-                      · refine esM_eq_bind (P := fun items => ∀ x ∈ items, ValueSymsOk st₁ x)
-                            ⟨rfl, fun items s2 hq => quantifierItems_symsOk st₁ false lhs hlhs s1 s2 items hq⟩
-                            fun items s2 hit =>
-                              esM_eq_bind (hquant false items ps bodyOps bindings s2
-                                (by simpa [ValueSymsOk] using hrhs) hit hb) hcont
+                  | all => dsimp only; exact hquantOp true "all" rhs hrhs
+                  | any => dsimp only; exact hquantOp false "any" rhs hrhs
                   | tryOr =>
                       cases lhs
                       all_goals try exact esM_eq_throw_bind
@@ -1486,6 +1516,35 @@ theorem runRules_symbolTable_ok {st₁ st₂ : SymbolTable}
         rcases hp with ⟨sr, hsr, rfl⟩; exact (hrules sr hsr).2.2.2
       exact runRules_iterate_symbolTable_ok hext limits ffi _ hrr hffi _ w w' hw hrun2
 
+private theorem matchQuery_fold_symbolTable_eq {α : Type} {st₁ st₂ : SymbolTable}
+    (hext : SymbolTableExtends st₁ st₂) (w : World) (q : Rule) (trusted : TrustedOrigins)
+    (limits : RunLimits) (ffi : FfiTable) (init : α) (onEval : Bool → WorldM (MatchControl α))
+    (post : MatchControl α → WorldM Bool) (s : UInt64)
+    (hw : WorldSymsOk st₁ w) (hq : RuleSymsOk st₁ q) (hffi : FfiSymsOk st₁ ffi) :
+    ((do
+        let ctrl ← foldBodyMatches (computeCandidates w.facts q.body trusted) #[] #[]
+          limits.maxSteps init (fun b _ _ => do
+            let ok ← evalRuleExpressions q.expressions.toList b st₁ ffi limits.maxSteps
+            onEval ok)
+        post ctrl).run.run s) =
+    ((do
+        let ctrl ← foldBodyMatches (computeCandidates w.facts q.body trusted) #[] #[]
+          limits.maxSteps init (fun b _ _ => do
+            let ok ← evalRuleExpressions q.expressions.toList b st₂ ffi limits.maxSteps
+            onEval ok)
+        post ctrl).run.run s) := by
+  have hEq := (foldBodyMatches_symbolTable_congr st₁ (computeCandidates w.facts q.body trusted)
+    (computeCandidates_symsOk st₁ w q.body trusted hw)
+    (fun b _ _ => do let ok ← evalRuleExpressions q.expressions.toList b st₁ ffi limits.maxSteps; onEval ok)
+    (fun b _ _ => do let ok ← evalRuleExpressions q.expressions.toList b st₂ ffi limits.maxSteps; onEval ok)
+    (fun _ => True)
+    (fun b _ _ sc hb _ => by
+      simp only [esM_bind_run]
+      rw [evalRuleExpressions_symbolTable_eq hext q.expressions.toList b ffi limits.maxSteps sc hq.2 hb hffi]
+      exact ⟨rfl, fun res _ _ => by cases res <;> trivial⟩)
+    #[] #[] limits.maxSteps init s (by simp) trivial).1
+  rw [esM_bind_run, esM_bind_run, hEq]
+
 private theorem matchQueryOne_symbolTable_eq {st₁ st₂ : SymbolTable}
     (hext : SymbolTableExtends st₁ st₂) (w : World) (q : Rule) (trusted : TrustedOrigins)
     (limits : RunLimits) (ffi : FfiTable) (s : UInt64)
@@ -1493,17 +1552,9 @@ private theorem matchQueryOne_symbolTable_eq {st₁ st₂ : SymbolTable}
     (w.matchQueryOne q trusted st₁ limits ffi).run.run s =
     (w.matchQueryOne q trusted st₂ limits ffi).run.run s := by
   unfold World.matchQueryOne; dsimp only
-  have hEq := (foldBodyMatches_symbolTable_congr st₁ (computeCandidates w.facts q.body trusted)
-    (computeCandidates_symsOk st₁ w q.body trusted hw)
-    (fun b _ _ => do let ok ← evalRuleExpressions q.expressions.toList b st₁ ffi limits.maxSteps; if ok then pure (.stop true) else pure (.cont false))
-    (fun b _ _ => do let ok ← evalRuleExpressions q.expressions.toList b st₂ ffi limits.maxSteps; if ok then pure (.stop true) else pure (.cont false))
-    (fun _ => True)
-    (fun b _ _ sc hb _ => by
-      simp only [esM_bind_run]
-      rw [evalRuleExpressions_symbolTable_eq hext q.expressions.toList b ffi limits.maxSteps sc hq.2 hb hffi]
-      exact ⟨rfl, fun res _ _ => by cases res <;> trivial⟩)
-    #[] #[] limits.maxSteps false s (by simp) trivial).1
-  rw [esM_bind_run, esM_bind_run, hEq]
+  exact matchQuery_fold_symbolTable_eq hext w q trusted limits ffi false
+    (fun ok => if ok then pure (.stop true) else pure (.cont false))
+    (fun | .stop b => pure b | .cont b => pure b) s hw hq hffi
 
 private theorem matchQueryAll_symbolTable_eq {st₁ st₂ : SymbolTable}
     (hext : SymbolTableExtends st₁ st₂) (w : World) (q : Rule) (trusted : TrustedOrigins)
@@ -1512,17 +1563,9 @@ private theorem matchQueryAll_symbolTable_eq {st₁ st₂ : SymbolTable}
     (w.matchQueryAll q trusted st₁ limits ffi).run.run s =
     (w.matchQueryAll q trusted st₂ limits ffi).run.run s := by
   unfold World.matchQueryAll; dsimp only
-  have hEq := (foldBodyMatches_symbolTable_congr st₁ (computeCandidates w.facts q.body trusted)
-    (computeCandidates_symsOk st₁ w q.body trusted hw)
-    (fun b _ _ => do let ok ← evalRuleExpressions q.expressions.toList b st₁ ffi limits.maxSteps; if ok then pure (.cont (true, true)) else pure (.stop (true, false)))
-    (fun b _ _ => do let ok ← evalRuleExpressions q.expressions.toList b st₂ ffi limits.maxSteps; if ok then pure (.cont (true, true)) else pure (.stop (true, false)))
-    (fun _ => True)
-    (fun b _ _ sc hb _ => by
-      simp only [esM_bind_run]
-      rw [evalRuleExpressions_symbolTable_eq hext q.expressions.toList b ffi limits.maxSteps sc hq.2 hb hffi]
-      exact ⟨rfl, fun res _ _ => by cases res <;> trivial⟩)
-    #[] #[] limits.maxSteps (false, true) s (by simp) trivial).1
-  rw [esM_bind_run, esM_bind_run, hEq]
+  exact matchQuery_fold_symbolTable_eq hext w q trusted limits ffi (false, true)
+    (fun ok => if ok then pure (.cont (true, true)) else pure (.stop (true, false)))
+    (fun | .stop (saw, ok) => pure (saw && ok) | .cont (saw, ok) => pure (saw && ok)) s hw hq hffi
 
 private theorem matchAnyQuery_symbolTable_eq {st₁ st₂ : SymbolTable}
     (origin : Origin) (blockScopes : Array Scope)
@@ -1701,21 +1744,18 @@ theorem authorizesScoped_symbolTable_eq {st₁ st₂ : SymbolTable}
     have hfeq : w2.facts = w1.facts := by
       unfold World.evalChecks at hchk1
       rw [← Array.foldlM_toList] at hchk1
-      suffices hf : ∀ (l : List ScopedCheck) (acc out : World × Array (Origin × Nat)),
-          l.foldlM (init := acc) (fun (cw, fl) sc => do
-            let (nw, p) ← cw.evalCheck sc st₁ extKeys₁ limits ffi
-            .ok (nw, if p then fl else fl.push (sc.origin, sc.checkIndex))) = .ok out →
-          out.1.facts = acc.1.facts from hf checks.toList (w1, #[]) (w2, #[]) hchk1
-      intro l; induction l with
-      | nil => intro acc out h; cases h; rfl
-      | cons sc rest ih =>
-          intro acc out h
-          simp only [List.foldlM_cons, Bind.bind, Except.bind] at h
+      exact list_foldlM_except_unary _
+        (fun a b : World × Array (Origin × Nat) => b.1.facts = a.1.facts) (fun _ => True)
+        (fun _ _ => rfl) (fun _ _ _ h1 h2 => h2.trans h1) (fun _ _ _ => trivial)
+        checks.toList
+        (fun sc _ acc out _ hstep => by
+          simp only [Bind.bind, Except.bind] at hstep
           cases hc : acc.1.evalCheck sc st₁ extKeys₁ limits ffi with
-          | error _ => rw [hc] at h; cases h
+          | error _ => rw [hc] at hstep; cases hstep
           | ok res =>
-              rw [hc] at h
-              exact (ih _ out h).trans (evalCheck_facts_eq acc.1 res.1 sc st₁ extKeys₁ limits ffi res.2 hc)
+              rw [hc] at hstep; cases hstep
+              exact evalCheck_facts_eq acc.1 res.1 sc st₁ extKeys₁ limits ffi res.2 hc)
+        (w1, #[]) (w2, #[]) trivial hchk1
     exact fun tf htf => hw1 tf (hfeq ▸ htf)
   have hpol1 := evalPolicies_symbolTable_ok hext w2 policies authorizerScopes extKeys₁ extKeys₂ limits ffi hw2 hauthScopes hpols hffi hpol
   exact ⟨w1, w2, w3, hrun1, hchk1, hpol1⟩

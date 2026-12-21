@@ -259,8 +259,9 @@ structure ChainForgeAdversary where
   main (rootPk : ByteArray) (honestTok : RawToken) : ProbComp RawToken
 
 /-- Forgery event at a specific honest key index `k : Fin (L + 1)`:
-    `tok'` verifies under `pk_0`, uses `pk_k` at position `k`, and presents a fresh verified
-    block payload (`≠ honestMsg_k`) or a fresh seal signature at position `k` (`sealPayload ≠ honestMsg_k`). -/
+    `tok'` verifies under `pk_0`, uses `pk_k` at position `k`, and either presents a fresh
+    verified block payload (`≠ honestMsg_k`), or truncates the chain at `k = tok'.blocks.size + 1`
+    with either a fresh seal signature or a recovered unsealed `.nextSecret` for `pk_k`. -/
 noncomputable def chainForgeAt (S : DeterministicSuite unifSpec) (alg : Algorithm) (L : ℕ)
     (keys : Fin (L + 2) → ByteArray × ByteArray)
     (pairs : Fin (L + 1) → ByteArray × Signature) (tok' : RawToken) (k : Fin (L + 1)) : Bool :=
@@ -272,8 +273,10 @@ noncomputable def chainForgeAt (S : DeterministicSuite unifSpec) (alg : Algorith
       ∃ msg, blockPayloadAt tok' k.val = .ok msg ∧ msg ≠ (pairs k).1) ∨
      (k.val = tok'.blocks.size + 1 ∧
       tok'.lastBlock.nextKey = pk_k ∧
-      tok'.isSealed = true ∧
-      Payload.sealPayload tok'.lastBlock.block tok'.lastBlock.nextKey tok'.lastBlock.signature ≠ (pairs k).1)))
+      match tok'.proof with
+      | .finalSignature _ =>
+          Payload.sealPayload tok'.lastBlock.block tok'.lastBlock.nextKey tok'.lastBlock.signature ≠ (pairs k).1
+      | .nextSecret _ => True)))
 
 /-- Multi-block chain unforgeability experiment: adversary wins if it forges at ANY index `k : Fin (L + 1)`. -/
 noncomputable def chainForgeExperiment (S : DeterministicSuite unifSpec) (alg : Algorithm) (L : ℕ)
@@ -288,16 +291,20 @@ noncomputable def chainForgeAdvantage (S : DeterministicSuite unifSpec) (alg : A
     (blockDatas : Fin (L + 1) → ByteArray) (adv : ChainForgeAdversary) : ℝ≥0∞ :=
   ProbCompRuntime.probComp.evalDist (chainForgeExperiment S alg L blockDatas adv) {true}
 
-/-- Extract a candidate `(msg, sig)` forgery at guessed index `g : Fin (L + 1)` from `tok'`. -/
-def extractChainForgery {L : ℕ} (tok' : RawToken) (g : Fin (L + 1)) : ByteArray × Signature :=
+/-- Extract a candidate `(msg, sig)` forgery at guessed index `g : Fin (L + 1)` from `tok'`,
+    using `pk_g` to sign a fresh empty probe message if `tok'` truncates with an unsealed secret key. -/
+def extractChainForgery (S : DeterministicSuite unifSpec) (alg : Algorithm) {L : ℕ}
+    (pk_g : ByteArray) (tok' : RawToken) (g : Fin (L + 1)) : ProbComp (ByteArray × Signature) :=
   if g.val ≤ tok'.blocks.size then
     let msg := match blockPayloadAt tok' g.val with | .ok m => m | .error _ => ByteArray.empty
-    (msg, (blockAt tok' g.val).signature)
+    pure (msg, (blockAt tok' g.val).signature)
   else
     match tok'.proof with
     | .finalSignature finalSig =>
-        (Payload.sealPayload tok'.lastBlock.block tok'.lastBlock.nextKey tok'.lastBlock.signature, finalSig)
-    | .nextSecret _ => (ByteArray.empty, ByteArray.empty)
+        pure (Payload.sealPayload tok'.lastBlock.block tok'.lastBlock.nextKey tok'.lastBlock.signature, finalSig)
+    | .nextSecret sk' => do
+        let σ ← (S.algOf alg).sign pk_g sk' ByteArray.empty
+        pure (ByteArray.empty, σ)
 
 /-- Explicit black-box EUF-CMA reduction for multi-block chain unforgeability:
     uniformly guesses `g ← $[0..L]`, embeds the challenge public key `pk*` at index `g`
@@ -311,14 +318,46 @@ def chainReduction (S : DeterministicSuite unifSpec) (alg : Algorithm) (L : ℕ)
     let keysSim := Function.update keys g.castSucc (pkStar, ByteArray.empty)
     let (honestTok, _) ← buildChainPrefixOracle S alg L blockDatas g keysSim L (Nat.le_refl L)
     let tok' ← liftProb (adv.main (keysSim ⟨0, by omega⟩).1 honestTok)
-    pure (extractChainForgery tok' g)
+    liftProb (extractChainForgery S alg pkStar tok' g)
+
+private theorem buildChainPrefix_pair_nonempty (S : DeterministicSuite unifSpec) (alg : Algorithm)
+    (L : ℕ) (blockDatas : Fin (L + 1) → ByteArray) (keys : Fin (L + 2) → ByteArray × ByteArray) :
+    ∀ (m : ℕ) (hm : m ≤ L) (tok : RawToken) (pairs : Fin (m + 1) → ByteArray × Signature),
+      (tok, pairs) ∈ support (buildChainPrefix S alg L blockDatas keys m hm) →
+      ∀ g : Fin (m + 1), (pairs g).1 ≠ ByteArray.empty
+  | 0, hm, tok, pairs, hsupp, g => by
+      simp only [buildChainPrefix, mem_support_bind_iff, support_pure, Set.mem_singleton_iff] at hsupp
+      rcases hsupp with ⟨sig, _, heq⟩
+      cases heq
+      intro hemp
+      have hsz := congrArg ByteArray.size hemp
+      have htag : Payload.tagBlock.size = 7 := rfl
+      simp only [Payload.blockPayloadV1, ByteArray.size_append, htag, ByteArray.size_empty] at hsz
+      omega
+  | m + 1, hm, tok, pairs, hsupp, g => by
+      simp only [buildChainPrefix, mem_support_bind_iff, support_pure, Set.mem_singleton_iff] at hsupp
+      rcases hsupp with ⟨⟨tok0, pairs0⟩, hbc, sig, _, heq⟩
+      cases heq
+      refine Fin.lastCases ?_ ?_ g
+      · simp only [Fin.snoc_last]
+        intro hemp
+        have hsz := congrArg ByteArray.size hemp
+        have htag : Payload.tagBlock.size = 7 := rfl
+        simp only [Payload.blockPayloadV1, ByteArray.size_append, htag, ByteArray.size_empty] at hsz
+        omega
+      · intro i
+        simp only [Fin.snoc_castSucc]
+        exact buildChainPrefix_pair_nonempty S alg L blockDatas keys m (by omega) tok0 pairs0 hbc i
 
 /-- **Chain Unforgeability**: for any chain of `L + 1` blocks (authority + `L` attenuations),
-    the adversary's chain forgery advantage is bounded by `(L + 1)` times the EUF-CMA advantage
+    the adversary's chain forgery advantage (covering block-payload forgery, sealed truncation,
+    and unsealed `.nextSecret` truncation) is bounded by `(L + 1)` times the EUF-CMA advantage
     of the explicit guessing reduction `chainReduction`. -/
 theorem chain_euf_cma_unforgeable
     (S : DeterministicSuite unifSpec) (alg : Algorithm) (L : ℕ)
     (blockDatas : Fin (L + 1) → ByteArray)
+    (hSignFromSk : ∀ pk sk, S.publicOfSk alg sk = pk →
+      ∀ msg σ, σ ∈ support ((S.algOf alg).sign pk sk msg) → S.verifyFn alg pk msg σ = true)
     (adv : ChainForgeAdversary) :
     chainForgeAdvantage S alg L blockDatas adv ≤
       (L + 1 : ℝ≥0∞) *
@@ -330,23 +369,27 @@ theorem chain_euf_cma_unforgeable
     let (honestTok, pairs) ← buildChainPrefix S alg L blockDatas keys L (Nat.le_refl L)
     let tok' ← adv.main (keys ⟨0, by omega⟩).1 honestTok
     pure (keys, honestTok, pairs, tok')
+  let jointAt : Fin (L + 1) → ProbComp (((Fin (L + 2) → ByteArray × ByteArray) × RawToken ×
+      (Fin (L + 1) → ByteArray × Signature) × RawToken) × (ByteArray × Signature)) := fun g => do
+    let t ← joint
+    let forge ← extractChainForgery S alg (t.1 g.castSucc).1 t.2.2.2 g
+    pure (t, forge)
   let redCheck : Fin (L + 1) →
-      (Fin (L + 2) → ByteArray × ByteArray) × RawToken ×
-        (Fin (L + 1) → ByteArray × Signature) × RawToken → Bool :=
-    fun g t =>
-      let (keys, _, pairs, tok') := t
-      let forge := extractChainForgery tok' g
+      (((Fin (L + 2) → ByteArray × ByteArray) × RawToken ×
+        (Fin (L + 1) → ByteArray × Signature) × RawToken) × (ByteArray × Signature)) → Bool :=
+    fun g p =>
+      let ((keys, _, pairs, _), forge) := p
       !QueryLog.wasQueried ([⟨(pairs g).1, (pairs g).2⟩] : QueryLog (ByteArray →ₒ ByteArray)) forge.1 &&
         S.verifyFn alg (keys g.castSucc).1 forge.1 forge.2
   -- Step 1: Express `unforgeableAdvantage (chainReduction)` as the uniform average over `g : Fin (L + 1)`
   have hRedAvg :
       SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
           (chainReduction S alg L blockDatas adv) =
-        (∑ g : Fin (L + 1), 𝒟[joint >>= fun t => pure (redCheck g t)] {true}) / (L + 1 : ℝ≥0∞) := by
+        (∑ g : Fin (L + 1), 𝒟[jointAt g >>= fun p => pure (redCheck g p)] {true}) / (L + 1 : ℝ≥0∞) := by
     rw [SignatureAlg.unforgeableAdvantage, ProbCompRuntime.probComp_evalDist]
     unfold SignatureAlg.unforgeableExperiment chainReduction
     simp only [runWithSigningOracle_bind, runWithSigningOracle_liftProb,
-      runWithSigningOracle_pure, map_eq_bind_pure_comp, Function.comp_def, bind_assoc, pure_bind,
+      map_eq_bind_pure_comp, Function.comp_def, bind_assoc, pure_bind,
       List.nil_append, List.append_nil, S.verify_eq]
     rw [OracleComp.evalDist_bind_bind_swap_of_uniform (S.algOf alg).keygen $[0..L]]
     let : MeasurableSpace (Fin (L + 1)) := ⊤
@@ -360,7 +403,8 @@ theorem chain_euf_cma_unforgeable
     let cont : (Fin (L + 2) → ByteArray × ByteArray) → ProbComp Bool := fun keysReal => do
       let (honestTok, pairs) ← buildChainPrefix S alg L blockDatas keysReal L (Nat.le_refl L)
       let tok' ← adv.main (keysReal ⟨0, by omega⟩).1 honestTok
-      pure (redCheck g (keysReal, honestTok, pairs, tok'))
+      let forge ← extractChainForgery S alg (keysReal g.castSucc).1 tok' g
+      pure (redCheck g ((keysReal, honestTok, pairs, tok'), forge))
     have hstep1 :
         𝒟[do
             let kp ← (S.algOf alg).keygen
@@ -369,7 +413,7 @@ theorem chain_euf_cma_unforgeable
             let res ← (S.algOf alg).runWithSigningOracle kp.1 kp.2
               (buildChainPrefixOracle S alg L blockDatas g keysSim L (Nat.le_refl L))
             let tok' ← adv.main (keysSim ⟨0, by omega⟩).1 res.1.1
-            let forge := extractChainForgery tok' g
+            let forge ← extractChainForgery S alg kp.1 tok' g
             pure (!@QueryLog.wasQueried _ _ (Classical.typeDecidableEq _) res.2 forge.1 &&
               S.verifyFn alg kp.1 forge.1 forge.2)] =
         𝒟[(do
@@ -383,26 +427,38 @@ theorem chain_euf_cma_unforgeable
       have h0 := update_keys_fst_eq keys g pkStar ByteArray.empty skStar ⟨0, by omega⟩
       simp only [hgle, ↓reduceDIte, hfinEq, h0, Function.update_self, bind_assoc, pure_bind, redCheck]
       refine congrArg (fun c => 𝒟[c]) ?_
-      congr 1; funext ⟨honestTok, pairs⟩; congr 1; funext tok'; congr 1
+      congr 1; funext ⟨honestTok, pairs⟩; congr 1; funext tok'; congr 1; funext forge; congr 1
       convert rfl
     have hstep2 :
         𝒟[(do
             let kp ← (S.algOf alg).keygen
             let keys ← sampleKeyVec (L + 2) (S.algOf alg).keygen
             pure (Function.update keys g.castSucc kp)) >>= cont] =
-        𝒟[joint >>= fun t => pure (redCheck g t)] := by
-      rw [show (joint >>= fun t => pure (redCheck g t)) = sampleKeyVec (L + 2) (S.algOf alg).keygen >>= cont by
-        simp [joint, cont]]
+        𝒟[jointAt g >>= fun p => pure (redCheck g p)] := by
+      rw [show (jointAt g >>= fun p => pure (redCheck g p)) = sampleKeyVec (L + 2) (S.algOf alg).keygen >>= cont by
+        simp [jointAt, joint, cont]]
       exact OracleComp.evalDist_bind_congr_left_of_forall
         (fun [MeasurableSpace _] => evalDist_update_sampleKeyVec (S.algOf alg).keygen (L + 2) g.castSucc) cont
     exact hstep1.trans hstep2
   -- Step 2: For each `g : Fin (L + 1)`, winning at `g` implies `redCheck g` succeeds
   have hAtLe : ∀ g : Fin (L + 1),
       𝒟[joint >>= fun t => pure (chainForgeAt S alg L t.1 t.2.2.1 t.2.2.2 g)] {true} ≤
-        𝒟[joint >>= fun t => pure (redCheck g t)] {true} := by
+        𝒟[jointAt g >>= fun p => pure (redCheck g p)] {true} := by
     intro g
-    refine evalDist_bind_pure_bool_le joint _ _ ?_
-    rintro ⟨keys, _, pairs, tok'⟩ _ hf
+    have hMarg : 𝒟[joint >>= fun t => pure (chainForgeAt S alg L t.1 t.2.2.1 t.2.2.2 g)] {true} =
+        𝒟[jointAt g >>= fun p => pure (chainForgeAt S alg L p.1.1 p.1.2.2.1 p.1.2.2.2 g)] {true} := by
+      refine congrArg (fun (μ : Measure Bool) => μ {true}) ?_
+      simp only [jointAt, bind_assoc, pure_bind]
+      refine OracleComp.evalDist_bind_congr_of_support joint _ _ fun t _ => ?_
+      exact (evalDist_bind_const (extractChainForgery S alg (t.1 g.castSucc).1 t.2.2.2 g) _).symm
+    rw [hMarg]
+    refine evalDist_bind_pure_bool_le (jointAt g) _ _ ?_
+    rintro ⟨⟨keys, honestTok, pairs, tok'⟩, forge⟩ hsupp hf
+    have ⟨htSupp, hforgeSupp⟩ : (keys, honestTok, pairs, tok') ∈ support joint ∧
+        forge ∈ support (extractChainForgery S alg (keys g.castSucc).1 tok' g) := by
+      simp only [jointAt, mem_support_bind_iff, support_pure, Set.mem_singleton_iff] at hsupp
+      rcases hsupp with ⟨t, ht, f, hfs, heq⟩
+      cases heq; exact ⟨ht, hfs⟩
     let rootPk : PublicKey := ⟨alg, (keys ⟨0, by omega⟩).1⟩
     let pk_g : PublicKey := ⟨alg, (keys g.castSucc).1⟩
     have hwin : verifyChain S.toSignatureSuite rootPk tok' true = .ok () ∧
@@ -411,8 +467,10 @@ theorem chain_euf_cma_unforgeable
           ∃ msg, blockPayloadAt tok' g.val = .ok msg ∧ msg ≠ (pairs g).1) ∨
          (g.val = tok'.blocks.size + 1 ∧
           tok'.lastBlock.nextKey = pk_g ∧
-          tok'.isSealed = true ∧
-          Payload.sealPayload tok'.lastBlock.block tok'.lastBlock.nextKey tok'.lastBlock.signature ≠ (pairs g).1)) := by
+          match tok'.proof with
+          | .finalSignature _ =>
+              Payload.sealPayload tok'.lastBlock.block tok'.lastBlock.nextKey tok'.lastBlock.signature ≠ (pairs g).1
+          | .nextSecret _ => True)) := by
       rw [chainForgeAt, decide_eq_true_eq] at hf; exact hf
     obtain ⟨hver, hcases⟩ := hwin
     have hvalid := (verifyChain_ok_iff S rootPk tok' true).mp hver
@@ -422,22 +480,41 @@ theorem chain_euf_cma_unforgeable
         obtain ⟨msg', hmsg', hv⟩ := hvalid.2.1 g.val hle
         rw [hmsg] at hmsg'; cases hmsg'
         rw [hkey] at hv
+        simp only [extractChainForgery, hle, ↓reduceIte, hmsg, support_pure, Set.mem_singleton_iff] at hforgeSupp
+        subst hforgeSupp
         have hnotQ := wasQueried_singleton_eq_false (σ := (pairs g).2) hne.symm
         dsimp only [pk_g] at hv
-        simp [redCheck, extractChainForgery, hle, hmsg, hnotQ, hv]
-    | inr hseal =>
-        obtain ⟨heqSz, hlastKey, hisSealed, hne⟩ := hseal
+        simp [redCheck, hnotQ, hv]
+    | inr htrunc =>
+        obtain ⟨heqSz, hlastKey, hproof⟩ := htrunc
         have hnotLe : ¬ (g.val ≤ tok'.blocks.size) := by omega
         cases hpr : tok'.proof with
-        | nextSecret _ => simp [RawToken.isSealed, hpr] at hisSealed
         | finalSignature finalSig =>
+            rw [hpr] at hproof
             have hsealVer := hvalid.2.2.2
             rw [hpr, hlastKey] at hsealVer
-            have hnotQ := wasQueried_singleton_eq_false (σ := (pairs g).2) hne.symm
-            simp only [redCheck, extractChainForgery, hnotLe, ↓reduceIte, hpr, hnotQ]
+            simp only [extractChainForgery, hnotLe, ↓reduceIte, hpr, support_pure, Set.mem_singleton_iff] at hforgeSupp
+            subst hforgeSupp
+            have hnotQ := wasQueried_singleton_eq_false (σ := (pairs g).2) hproof.symm
+            simp only [redCheck, hnotQ]
             rw [hlastKey] at hnotQ ⊢
             dsimp only [pk_g] at hsealVer
             exact hsealVer
+        | nextSecret sk' =>
+            have hpkEq := hvalid.2.2.2
+            rw [hpr, hlastKey] at hpkEq
+            simp only [pk_g, PublicKey.mk.injEq] at hpkEq
+            simp only [extractChainForgery, hnotLe, ↓reduceIte, hpr, mem_support_bind_iff,
+              support_pure, Set.mem_singleton_iff] at hforgeSupp
+            rcases hforgeSupp with ⟨σ, hσ, rfl⟩
+            have hpairNe : (pairs g).1 ≠ ByteArray.empty := by
+              simp only [joint, mem_support_bind_iff, support_pure, Set.mem_singleton_iff] at htSupp
+              rcases htSupp with ⟨keys', _, ⟨ht', pairs'⟩, hbc, tok'', _, heq⟩
+              cases heq
+              exact buildChainPrefix_pair_nonempty S alg L blockDatas keys L (Nat.le_refl L) ht' pairs' hbc g
+            have hnotQ := wasQueried_singleton_eq_false (σ := (pairs g).2) hpairNe
+            have hver' := hSignFromSk (keys g.castSucc).1 sk' hpkEq.2 ByteArray.empty σ hσ
+            simp [redCheck, hnotQ, hver']
   -- Step 3: Finite union bound over `g : Fin (L + 1)` and cancel `(L + 1)`
   have hUnion :
       chainForgeAdvantage S alg L blockDatas adv ≤
@@ -450,10 +527,10 @@ theorem chain_euf_cma_unforgeable
   rw [hRedAvg]
   calc chainForgeAdvantage S alg L blockDatas adv
       ≤ ∑ g : Fin (L + 1), 𝒟[joint >>= fun t => pure (chainForgeAt S alg L t.1 t.2.2.1 t.2.2.2 g)] {true} := hUnion
-    _ ≤ ∑ g : Fin (L + 1), 𝒟[joint >>= fun t => pure (redCheck g t)] {true} :=
+    _ ≤ ∑ g : Fin (L + 1), 𝒟[jointAt g >>= fun p => pure (redCheck g p)] {true} :=
         Finset.sum_le_sum fun g _ => hAtLe g
     _ = (L + 1 : ℝ≥0∞) *
-          ((∑ g : Fin (L + 1), 𝒟[joint >>= fun t => pure (redCheck g t)] {true}) / (L + 1 : ℝ≥0∞)) := by
+          ((∑ g : Fin (L + 1), 𝒟[jointAt g >>= fun p => pure (redCheck g p)] {true}) / (L + 1 : ℝ≥0∞)) := by
         rw [ENNReal.mul_div_cancel (by positivity) (by simp)]
 
 end BiscuitProofs.Crypto
