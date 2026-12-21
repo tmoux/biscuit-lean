@@ -17,7 +17,7 @@ require Regex from git
   "https://github.com/pandaman64/lean-regex" @ "94d147ce899f598322aa339d1bf4099487801901" / "regex"
 
 require lasp from git
-  "https://github.com/tmoux/lasp" @ "598114d85fce18225d8e2c9daa14edc4eb530a65"
+  "https://github.com/tmoux/lasp" @ "3bad58ab63c36548e0e11e52b0aac0b111508850"
 
 @[default_target]
 lean_lib «Biscuit»

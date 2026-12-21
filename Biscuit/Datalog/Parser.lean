@@ -1,9 +1,11 @@
 import Biscuit.Datalog.Ast
 import Biscuit.Format.SymbolTable
 import Lasp.Codegen
+import Std.Data.HashMap
 
-/-! Eclipse Biscuit v3.3 Datalog text-format parser (backed by a `lasp`-compiled
-    fused DFA lexer) and canonical pretty-printer. -/
+/-! Eclipse Biscuit v3.3 Datalog text-format parser (end-to-end `lasp`-compiled
+    fused DFA parser with single-loop `Hoas.precedenceTable` expressions) and
+    canonical pretty-printer. -/
 
 namespace Biscuit.Datalog.Parser
 
@@ -58,10 +60,10 @@ structure ParsedAuthorizer where
 
 /-! ### Encoding & Calendar Helpers -/
 
-private def hexVal? (c : Char) : Option UInt8 :=
-  if '0' ≤ c && c ≤ '9' then some (c.toNat - '0'.toNat).toUInt8
-  else if 'a' ≤ c && c ≤ 'f' then some (c.toNat - 'a'.toNat + 10).toUInt8
-  else if 'A' ≤ c && c ≤ 'F' then some (c.toNat - 'A'.toNat + 10).toUInt8
+@[inline] private def hexByteVal? (b : UInt8) : Option UInt8 :=
+  if 48 ≤ b && b ≤ 57 then some (b - 48)
+  else if 97 ≤ b && b ≤ 102 then some (b - 87)
+  else if 65 ≤ b && b ≤ 70 then some (b - 55)
   else none
 
 private def hexDigit (n : UInt8) : Char :=
@@ -77,19 +79,23 @@ def encodeHex (bs : ByteArray) : String := Id.run do
     out := out.push (hexDigit (b &&& 0x0F))
   return String.ofList out.toList
 
-/-- Decode an even-length hexadecimal string into a `ByteArray`. -/
-def decodeHex (s : String) : Except String ByteArray := do
-  let cs := s.toList.toArray
-  if cs.size % 2 != 0 then
+private def decodeHexRange (bs : ByteArray) (start stop : Nat) : Except String ByteArray := do
+  let len := stop - start
+  if len % 2 != 0 then
     throw "hex literal must have an even number of digits"
-  let mut out := ByteArray.emptyWithCapacity (cs.size / 2)
-  let mut i := 0
-  while i + 1 < cs.size do
-    match hexVal? cs[i]!, hexVal? cs[i + 1]! with
+  let mut out := ByteArray.emptyWithCapacity (len / 2)
+  let mut i := start
+  while i + 1 < stop do
+    match hexByteVal? (bs.get! i), hexByteVal? (bs.get! (i + 1)) with
     | some hi, some lo => out := out.push ((hi <<< 4) ||| lo)
     | _, _ => throw "invalid hexadecimal digit"
     i := i + 2
   return out
+
+/-- Decode an even-length hexadecimal string into a `ByteArray`. -/
+def decodeHex (s : String) : Except String ByteArray :=
+  let bs := s.toUTF8
+  decodeHexRange bs 0 bs.size
 
 private def isLeapYear (y : Int) : Bool :=
   (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
@@ -150,39 +156,41 @@ private def escapeString (s : String) : String := Id.run do
     | _    => out := out.push c
   return String.ofList out.toList
 
-private def parseDateString (raw : String) : Except String UInt64 := do
-  let cs := raw.toList.toArray
-  let readNat (start count : Nat) : Nat := Id.run do
-    let mut acc := 0
-    for k in [:count] do
-      acc := acc * 10 + (cs[start + k]!.toNat - '0'.toNat)
-    return acc
-  let mut yEnd := 0
-  while yEnd < cs.size && cs[yEnd]!.isDigit do yEnd := yEnd + 1
-  let year := readNat 0 yEnd
-  let month := readNat (yEnd + 1) 2
-  let day := readNat (yEnd + 4) 2
-  let hour := readNat (yEnd + 7) 2
-  let minute := readNat (yEnd + 10) 2
-  let second := readNat (yEnd + 13) 2
+@[inline] private def readNat2 (bs : ByteArray) (i : Nat) : Nat :=
+  ((bs.get! i).toNat - 48) * 10 + ((bs.get! (i + 1)).toNat - 48)
+
+private def parseDateRange (bs : ByteArray) (start stop : Nat) : Except String UInt64 := do
+  let mut yEnd := start
+  let mut year : Nat := 0
+  while yEnd < stop && (let b := bs.get! yEnd; 48 ≤ b && b ≤ 57) do
+    year := year * 10 + ((bs.get! yEnd).toNat - 48)
+    yEnd := yEnd + 1
+  let month := readNat2 bs (yEnd + 1)
+  let day := readNat2 bs (yEnd + 4)
+  let hour := readNat2 bs (yEnd + 7)
+  let minute := readNat2 bs (yEnd + 10)
+  let second := readNat2 bs (yEnd + 13)
   let mut idx := yEnd + 15
-  if idx < cs.size && cs[idx]! == '.' then
+  if idx < stop && bs.get! idx == 46 then
     idx := idx + 1
-    while idx < cs.size && cs[idx]!.isDigit do idx := idx + 1
+    while idx < stop && (let b := bs.get! idx; 48 ≤ b && b ≤ 57) do
+      idx := idx + 1
   let tzOffsetSecs : Int ←
-    match cs[idx]? with
-    | some 'Z' | some 'z' => pure 0
-    | some '+' =>
-        let oh := readNat (idx + 1) 2
-        let om := readNat (idx + 4) 2
+    if idx < stop then
+      let b := bs.get! idx
+      if b == 90 || b == 122 then pure 0
+      else if b == 43 then
+        let oh := readNat2 bs (idx + 1)
+        let om := readNat2 bs (idx + 4)
         if oh > 23 || om > 59 then throw "invalid timezone offset in date literal"
         pure ((oh * 3600 + om * 60 : Nat) : Int)
-    | some '-' =>
-        let oh := readNat (idx + 1) 2
-        let om := readNat (idx + 4) 2
+      else if b == 45 then
+        let oh := readNat2 bs (idx + 1)
+        let om := readNat2 bs (idx + 4)
         if oh > 23 || om > 59 then throw "invalid timezone offset in date literal"
         pure (-((oh * 3600 + om * 60 : Nat) : Int))
-    | _ => throw "expected 'Z' or timezone offset in date literal"
+      else throw "expected 'Z' or timezone offset in date literal"
+    else throw "expected 'Z' or timezone offset in date literal"
   let yInt : Int := (year : Int)
   if month < 1 || month > 12 then throw "invalid month in date literal"
   if day < 1 || day > daysInMonth yInt month then throw "invalid day in date literal"
@@ -194,49 +202,145 @@ private def parseDateString (raw : String) : Except String UInt64 := do
   if totalSecs ≥ (UInt64.size : Int) then throw "date exceeds UInt64 timestamp range"
   return UInt64.ofNat totalSecs.toNat
 
-private def parseInt64Digits (neg : Bool) (digits : String) : Except String Int64 := do
-  let mut acc : Nat := 0
-  for c in digits.toList do
-    acc := acc * 10 + (c.toNat - '0'.toNat)
-  if neg then
-    if acc > 9223372036854775808 then throw "integer literal out of Int64 range"
-    return Int64.ofInt (-(acc : Int))
-  else
-    if acc > 9223372036854775807 then throw "integer literal out of Int64 range"
-    return Int64.ofNat acc
+/-! ### End-to-End `lasp`-Compiled Biscuit v3.3 Parser -/
 
-/-! ### `lasp`-Compiled Fused DFA Lexer -/
+namespace Raw
 
-namespace Lex
+/-- Unsigned integer literal paired with its starting byte offset (for `-42` adjacency checks). -/
+structure NatTok where
+  start : USize
+  val   : UInt64
+  deriving Repr, BEq, Inhabited
 
-/-- Lexical token kinds for Eclipse Biscuit v3.3 Datalog. -/
-inductive TokKind where
+/-- Statement-introducing keyword (`check`, `reject`, `allow`, `deny`). -/
+inductive StmtKw where
+  | check | reject | allow | deny
+  deriving Repr, BEq, Inhabited
+
+/-- Uninterned Biscuit v3.3 term AST produced directly by the `lasp` parser. -/
+inductive RawTerm where
+  | var    (name : String)
+  | str    (val : String)
+  | date   (res : Except String UInt64)
+  | posInt (val : UInt64)
+  | negInt (minusEnd : USize) (nat : NatTok)
+  | hex    (res : Except String ByteArray)
+  | bool   (b : Bool)
+  | null
+  | param  (name : String)
+  | array  (elems : List RawTerm)
+  | set    (elems : List RawTerm)
+  | map    (entries : List (RawTerm × RawTerm))
+  deriving Inhabited
+
+/-- Uninterned Biscuit v3.3 expression AST built by `Hoas.precedenceTable`. -/
+inductive RawExpr where
+  | term      (t : RawTerm)
+  | parens    (e : RawExpr)
+  | not       (e : RawExpr)
+  | bin       (op : OpBinary) (lhs rhs : RawExpr)
+  | index     (base idx : RawExpr)
+  | method    (base : RawExpr) (name : String) (arg : Option RawExpr)
+  | methodAll (base : RawExpr) (params : Array String) (body : RawExpr)
+  | methodAny (base : RawExpr) (params : Array String) (body : RawExpr)
+  deriving Inhabited
+
+/-- Uninterned scope entry (`authority`, `previous`, `<alg>/<hex>`, or `{param}`). -/
+inductive RawScope where
+  | kw     (name : String)
+  | pubKey (raw : String)
+  | param  (name : String)
+  deriving Inhabited
+
+/-- Uninterned predicate (`name(t1, ..., tn)`). -/
+structure RawPred where
+  name  : String
+  terms : Array RawTerm
+  deriving Inhabited
+
+/-- Uninterned rule-body item (predicate or expression). -/
+inductive RawBodyItem where
+  | pred (p : RawPred)
+  | expr (e : RawExpr)
+  deriving Inhabited
+
+/-- Uninterned rule/query body (`items` + optional `trusting scopes`). -/
+structure RawRuleBody where
+  items  : Array RawBodyItem
+  scopes : Array RawScope
+  deriving Inhabited
+
+/-- Tail after `check`/`reject`/`allow`/`deny`: predicate args or `<subKw> queries`. -/
+inductive KwStmtTail where
+  | pred    (terms : Array RawTerm) (body : Option RawRuleBody)
+  | queries (sub : String) (qs : Array RawRuleBody)
+  deriving Inhabited
+
+/-- Uninterned top-level statement. -/
+inductive RawStmt where
+  | factOrRule (head : RawPred) (body : Option RawRuleBody)
+  | kwClause   (kw : StmtKw) (sub : String) (queries : Array RawRuleBody)
+  deriving Inhabited
+
+/-- Uninterned block / authorizer program. -/
+structure RawProgram where
+  scopes : Array RawScope
+  stmts  : Array RawStmt
+  deriving Inhabited
+
+/-- Tagged parser output covering programs and single-item entry points in one compiled grammar. -/
+inductive RawInput where
+  | program    (p : RawProgram)
+  | singleStmt (s : RawStmt)
+  | singleExpr (e : RawExpr)
+  | singleTerm (t : RawTerm)
+  deriving Inhabited
+
+/-- Compact 36-token set for Eclipse Biscuit v3.3 Datalog (statement/quantifier/operator
+    classes are merged with unboxed payloads to minimize DFA states and `.olean` size). -/
+inductive BTok where
+  -- Internal single-item entry selectors (ASCII control bytes 0x01..0x03)
+  | modeStmt | modeExpr | modeTerm
+  -- Keywords (6)
+  | kwTrusting | kwStmt | kwQuant | kwOr | kwBool | kwNull
+  -- Punctuation (12)
   | lparen | rparen | lbrack | rbrack | lbrace | rbrace
   | comma | colon | semi | dot | larrow | rarrow
-  | bang | oror | andand | eq | ne | heq | hne | le | ge | lt | gt
-  | caret | pipe | amp | plus | minus | mul | div
-  | str (val : String)
-  | date (raw : String)
-  | nat (digits : String)
-  | hexBytes (raw : String)
-  | pubKey (raw : String)
-  | var (name : String)
-  | ident (name : String)
-  deriving Repr, BEq, Inhabited
+  -- Operators (10)
+  | oror | andand | cmpOp | caret | pipe | amp | plus | minus | mulOp | bang
+  -- Literals & Identifiers (7)
+  | str | date | nat | hexBytes | pubKey | var | ident
+  deriving DecidableEq, Repr
 
-/-- Token paired with its byte offset in the input buffer. -/
-structure SpanTok where
-  offset : Nat
-  kind   : TokKind
-  deriving Repr, BEq, Inhabited
+instance : TokenName BTok where
+  tokenName
+    | .modeStmt => "<stmt>" | .modeExpr => "<expr>" | .modeTerm => "<term>"
+    | .kwTrusting => "'trusting'" | .kwStmt => "statement keyword"
+    | .kwQuant => "'all'/'any'" | .kwOr => "'or'" | .kwBool => "boolean" | .kwNull => "'null'"
+    | .lparen => "'('" | .rparen => "')'" | .lbrack => "'['" | .rbrack => "']'"
+    | .lbrace => "'{'" | .rbrace => "'}'" | .comma => "','" | .colon => "':'"
+    | .semi => "';'" | .dot => "'.'" | .larrow => "'<-'" | .rarrow => "'->'"
+    | .oror => "'||'" | .andand => "'&&'" | .cmpOp => "comparison operator"
+    | .caret => "'^'" | .pipe => "'|'" | .amp => "'&'" | .plus => "'+'"
+    | .minus => "'-'" | .mulOp => "'*'/'/'" | .bang => "'!'"
+    | .str => "string" | .date => "date" | .nat => "integer"
+    | .hexBytes => "hex literal" | .pubKey => "public key" | .var => "variable" | .ident => "identifier"
 
-inductive OneTok where | tok deriving DecidableEq, Repr
-
-instance : TokenName OneTok where
-  tokenName | .tok => "token"
-
-def OnePayload : OneTok → Type
-  | .tok => SpanTok
+def BPayload : BTok → Type
+  | .kwStmt   => StmtKw
+  | .kwQuant  => Bool -- true = all, false = any
+  | .kwBool   => Bool -- true / false
+  | .cmpOp    => OpBinary
+  | .minus    => USize
+  | .mulOp    => OpBinary
+  | .str      => String
+  | .date     => Except String UInt64
+  | .nat      => NatTok
+  | .hexBytes => Except String ByteArray
+  | .pubKey   => String
+  | .var      => String
+  | .ident    => String
+  | _         => Unit
 
 /-- Zero-copy Biscuit string decoder (`"..."` → unescaped UTF-8 `String`). -/
 def decodeStringSpan (span : Lasp.Runtime.ByteSpan) : String :=
@@ -275,20 +379,118 @@ where
           go bs stopN (i + 2) (i + 2) (acc1.push c)
   termination_by stopN - i
 
-@[inline] def mkConstTok (k : TokKind) (s : Lasp.Runtime.ByteSpan) : SpanTok := ⟨s.start.toNat, k⟩
-@[inline] def mkStrTok (s : Lasp.Runtime.ByteSpan) : SpanTok := ⟨s.start.toNat, .str (decodeStringSpan s)⟩
-@[inline] def mkDateTok (s : Lasp.Runtime.ByteSpan) : SpanTok := ⟨s.start.toNat, .date s.toStringUnchecked⟩
-@[inline] def mkNatTok (s : Lasp.Runtime.ByteSpan) : SpanTok := ⟨s.start.toNat, .nat s.toStringUnchecked⟩
-@[inline] def mkHexTok (s : Lasp.Runtime.ByteSpan) : SpanTok := ⟨s.start.toNat, .hexBytes (s.toSubStringUnchecked 4 0)⟩
-@[inline] def mkPkTok (s : Lasp.Runtime.ByteSpan) : SpanTok := ⟨s.start.toNat, .pubKey s.toStringUnchecked⟩
-@[inline] def mkVarTok (s : Lasp.Runtime.ByteSpan) : SpanTok := ⟨s.start.toNat, .var (s.toSubStringUnchecked 1 0)⟩
-@[inline] def mkIdentTok (s : Lasp.Runtime.ByteSpan) : SpanTok := ⟨s.start.toNat, .ident s.toStringUnchecked⟩
-@[inline] def pushTok (p : Array SpanTok × SpanTok) : Array SpanTok := p.1.push p.2
+/-- Zero-allocation unsigned integer parser capped at `2^63 + 1` (exact for Int64 range checks). -/
+@[inline] def parseNatSpan (span : Lasp.Runtime.ByteSpan) : NatTok :=
+  let limit : UInt64 := 9223372036854775809
+  let stop := min span.stop.toNat span.bs.size
+  let rec go (i : Nat) (acc : UInt64) : UInt64 :=
+    if i >= stop then acc
+    else
+      let d : UInt64 := ((span.bs.get! i) - 48).toUInt64
+      let acc' :=
+        if acc >= limit then limit
+        else if acc > 922337203685477580 then limit
+        else
+          let next := acc * 10 + d
+          if next > limit then limit else next
+      go (i + 1) acc'
+  termination_by stop - i
+  ⟨span.start, go span.start.toNat 0⟩
+
+@[inline] def decodeStmtKw (s : Lasp.Runtime.ByteSpan) : StmtKw :=
+  match s.bs.get! s.start.toNat with
+  | 99  => .check  -- 'c'
+  | 114 => .reject -- 'r'
+  | 97  => .allow  -- 'a'
+  | _   => .deny   -- 'd'
+
+@[inline] def decodeQuantKw (s : Lasp.Runtime.ByteSpan) : Bool :=
+  s.bs.get! (s.start.toNat + 1) == 108 -- 'l' -> all, 'n' -> any
+
+@[inline] def decodeBoolKw (s : Lasp.Runtime.ByteSpan) : Bool :=
+  s.bs.get! s.start.toNat == 116 -- 't' -> true, 'f' -> false
+
+@[inline] def decodeCmpOp (s : Lasp.Runtime.ByteSpan) : OpBinary :=
+  let b0 := s.bs.get! s.start.toNat
+  let len := s.stop - s.start
+  if b0 == 61 then if len == 3 then .equal else .heterogeneousEqual
+  else if b0 == 33 then if len == 3 then .notEqual else .heterogeneousNotEqual
+  else if b0 == 60 then if len == 2 then .lessOrEqual else .lessThan
+  else if len == 2 then .greaterOrEqual else .greaterThan
+
+@[inline] def decodeMulOp (s : Lasp.Runtime.ByteSpan) : OpBinary :=
+  if s.bs.get! s.start.toNat == 42 then .mul else .div
+
+@[inline] def parseDateSpan (s : Lasp.Runtime.ByteSpan) : Except String UInt64 :=
+  parseDateRange s.bs s.start.toNat (min s.stop.toNat s.bs.size)
+
+@[inline] def decodeHexSpan (s : Lasp.Runtime.ByteSpan) : Except String ByteArray :=
+  decodeHexRange s.bs (s.start.toNat + 4) (min s.stop.toNat s.bs.size)
+
+@[inline] def spanStop (s : Lasp.Runtime.ByteSpan) : USize := s.stop
+@[inline] def spanStr (s : Lasp.Runtime.ByteSpan) : String := s.toStringUnchecked
+@[inline] def spanDrop1 (s : Lasp.Runtime.ByteSpan) : String := s.toSubStringUnchecked 1 0
+
+-- Semantic action helpers for `compile_parser`
+@[inline] def stmtKwName : StmtKw → String
+  | .check => "check" | .reject => "reject" | .allow => "allow" | .deny => "deny"
+@[inline] def quantKwName (isAll : Bool) : String := if isAll then "all" else "any"
+
+@[inline] def mkPosInt (n : NatTok) : RawTerm := .posInt n.val
+@[inline] def mkNegInt (p : USize × NatTok) : RawTerm := .negInt p.1 p.2
+@[inline] def consTerm (p : RawTerm × List RawTerm) : List RawTerm := p.1 :: p.2
+@[inline] def mkArrayTerm (p : RawTerm × List RawTerm) : RawTerm := .array (p.1 :: p.2)
+@[inline] def consEntry (p : (RawTerm × RawTerm) × List (RawTerm × RawTerm)) : List (RawTerm × RawTerm) := p.1 :: p.2
+@[inline] def mkMapTail (p : RawTerm × List (RawTerm × RawTerm)) : RawTerm → RawTerm :=
+  fun k0 => .map ((k0, p.1) :: p.2)
+@[inline] def mkSetTail (rest : List RawTerm) : RawTerm → RawTerm :=
+  fun t0 => .set (t0 :: rest)
+@[inline] def applyTermTail (p : RawTerm × (RawTerm → RawTerm)) : RawTerm := p.2 p.1
+
+@[inline] def mkBinOp (op : OpBinary) (a b : RawExpr) : RawExpr := .bin op a b
+@[inline] def mkPostIndex (idx : RawExpr) (base : RawExpr) : RawExpr := .index base idx
+@[inline] def mkPostMethod (p : String × Option RawExpr) (base : RawExpr) : RawExpr := .method base p.1 p.2
+@[inline] def mkPostQuant (p : Bool × (Array String × RawExpr)) (base : RawExpr) : RawExpr :=
+  if p.1 then .methodAll base p.2.1 p.2.2 else .methodAny base p.2.1 p.2.2
+@[inline] def singletonStr (s : String) : Array String := #[s]
+@[inline] def pushStr (p : Array String × String) : Array String := p.1.push p.2
+
+@[inline] def singletonTerm (t : RawTerm) : Array RawTerm := #[t]
+@[inline] def pushTerm (p : Array RawTerm × RawTerm) : Array RawTerm := p.1.push p.2
+@[inline] def mkPred (p : String × Array RawTerm) : RawPred := ⟨p.1, p.2⟩
+
+@[inline] def singletonScope (s : RawScope) : Array RawScope := #[s]
+@[inline] def pushScope (p : Array RawScope × RawScope) : Array RawScope := p.1.push p.2
+
+@[inline] def singletonBodyItem (x : RawBodyItem) : Array RawBodyItem := #[x]
+@[inline] def pushBodyItem (p : Array RawBodyItem × RawBodyItem) : Array RawBodyItem := p.1.push p.2
+@[inline] def mkRuleBody (p : Array RawBodyItem × Array RawScope) : RawRuleBody := ⟨p.1, p.2⟩
+@[inline] def singletonBody (b : RawRuleBody) : Array RawRuleBody := #[b]
+@[inline] def pushBody (p : Array RawRuleBody × RawRuleBody) : Array RawRuleBody := p.1.push p.2
+
+@[inline] def mkPredRuleTail (name : String) (tail : Array RawTerm × Option RawRuleBody) : RawStmt :=
+  .factOrRule ⟨name, tail.1⟩ tail.2
+@[inline] def mkNamedPredRule (p : String × (Array RawTerm × Option RawRuleBody)) : RawStmt :=
+  .factOrRule ⟨p.1, p.2.1⟩ p.2.2
+@[inline] def mkKwPredTail (tail : Array RawTerm × Option RawRuleBody) : KwStmtTail :=
+  .pred tail.1 tail.2
+@[inline] def mkKwQueryTail (p : String × Array RawRuleBody) : KwStmtTail :=
+  .queries p.1 p.2
+@[inline] def mkKwStmt (p : StmtKw × KwStmtTail) : RawStmt :=
+  match p.2 with
+  | .pred terms body => .factOrRule ⟨stmtKwName p.1, terms⟩ body
+  | .queries sub qs  => .kwClause p.1 sub qs
+
+@[inline] def pushStmt (p : Array RawStmt × RawStmt) : Array RawStmt := p.1.push p.2
+@[inline] def mkProgWithScopes (p : Array RawScope × Array RawStmt) : RawProgram := ⟨p.1, p.2⟩
+@[inline] def mkProgWithFirst (p : RawStmt × Array RawStmt) : RawProgram := ⟨#[], #[p.1] ++ p.2⟩
+@[inline] def mkTrustingFirstProg (p : (Array RawTerm × Option RawRuleBody) × Array RawStmt) : RawProgram :=
+  ⟨#[], #[.factOrRule ⟨"trusting", p.1.1⟩ p.1.2] ++ p.2⟩
 
 /-- Declarative `lasp` lexer for Eclipse Biscuit v3.3 Datalog (whitespace, `//` and `/* */`
     comments, RFC 3629 UTF-8 strings & identifiers, RFC 3339 dates, `hex:`, public keys,
-    `$var`, and all v3.3 operators). -/
-def biscuitLexer : StagedLexer ByteArray OneTok OnePayload :=
+    `$var`, keywords, and all v3.3 operators). -/
+def biscuitLexer : StagedLexer ByteArray BTok BPayload :=
   let lineComment := string "//" ++ᵣ mkStar (noneOf "\n")
   let blockComment :=
     string "/*"
@@ -311,146 +513,288 @@ def biscuitLexer : StagedLexer ByteArray OneTok OnePayload :=
   let varR := char '$' ++ᵣ plus identCont
   let hexR := string "hex:" ++ᵣ mkStar alphaNum
   let pkR := (string "ed25519/" |ᵣ string "secp256r1/" |ᵣ string "secp384r1/") ++ᵣ plus Lasp.Regex.hexDigit
-  let eC (r : Regex) (f : SAct Lasp.Runtime.ByteSpan SpanTok) :
-      LexRule SAct ByteArray OneTok OnePayload :=
-    r ==> emitWithSpan (Payload := OnePayload) OneTok.tok f
+  let stmtKwR := string "check" |ᵣ string "reject" |ᵣ string "allow" |ᵣ string "deny"
+  let cmpR :=
+    string "===" |ᵣ string "!==" |ᵣ string "==" |ᵣ string "!="
+      |ᵣ string "<=" |ᵣ string ">=" |ᵣ char '<' |ᵣ char '>'
   [ plus space   ==> skip
   , lineComment  ==> skip
   , blockComment ==> skip
-  , eC (char '(')     (act% (mkConstTok TokKind.lparen))
-  , eC (char ')')     (act% (mkConstTok TokKind.rparen))
-  , eC (char '[')     (act% (mkConstTok TokKind.lbrack))
-  , eC (char ']')     (act% (mkConstTok TokKind.rbrack))
-  , eC (char '{')     (act% (mkConstTok TokKind.lbrace))
-  , eC (char '}')     (act% (mkConstTok TokKind.rbrace))
-  , eC (char ',')     (act% (mkConstTok TokKind.comma))
-  , eC (char ':')     (act% (mkConstTok TokKind.colon))
-  , eC (char ';')     (act% (mkConstTok TokKind.semi))
-  , eC (char '.')     (act% (mkConstTok TokKind.dot))
-  , eC (string "<-")  (act% (mkConstTok TokKind.larrow))
-  , eC (string "->")  (act% (mkConstTok TokKind.rarrow))
-  , eC (string "===") (act% (mkConstTok TokKind.eq))
-  , eC (string "!==") (act% (mkConstTok TokKind.ne))
-  , eC (string "==")  (act% (mkConstTok TokKind.heq))
-  , eC (string "!=")  (act% (mkConstTok TokKind.hne))
-  , eC (string "<=")  (act% (mkConstTok TokKind.le))
-  , eC (string ">=")  (act% (mkConstTok TokKind.ge))
-  , eC (char '<')     (act% (mkConstTok TokKind.lt))
-  , eC (char '>')     (act% (mkConstTok TokKind.gt))
-  , eC (string "||")  (act% (mkConstTok TokKind.oror))
-  , eC (string "&&")  (act% (mkConstTok TokKind.andand))
-  , eC (char '!')     (act% (mkConstTok TokKind.bang))
-  , eC (char '^')     (act% (mkConstTok TokKind.caret))
-  , eC (char '|')     (act% (mkConstTok TokKind.pipe))
-  , eC (char '&')     (act% (mkConstTok TokKind.amp))
-  , eC (char '+')     (act% (mkConstTok TokKind.plus))
-  , eC (char '-')     (act% (mkConstTok TokKind.minus))
-  , eC (char '*')     (act% (mkConstTok TokKind.mul))
-  , eC (char '/')     (act% (mkConstTok TokKind.div))
-  , eC strLit         (act% mkStrTok)
-  , eC dateLit        (act% mkDateTok)
-  , eC (plus digit)   (act% mkNatTok)
-  , eC hexR           (act% mkHexTok)
-  , eC pkR            (act% mkPkTok)
-  , eC varR           (act% mkVarTok)
-  , eC identR         (act% mkIdentTok)
+  , byte 0x01    ==> emit (Payload := BPayload) .modeStmt
+  , byte 0x02    ==> emit (Payload := BPayload) .modeExpr
+  , byte 0x03    ==> emit (Payload := BPayload) .modeTerm
+  , string "trusting" ==> emit (Payload := BPayload) .kwTrusting
+  , stmtKwR           ==> emitWithSpan (Payload := BPayload) .kwStmt (act% decodeStmtKw)
+  , (string "all" |ᵣ string "any")   ==> emitWithSpan (Payload := BPayload) .kwQuant (act% decodeQuantKw)
+  , string "or"                      ==> emit (Payload := BPayload) .kwOr
+  , (string "true" |ᵣ string "false") ==> emitWithSpan (Payload := BPayload) .kwBool (act% decodeBoolKw)
+  , string "null"                    ==> emit (Payload := BPayload) .kwNull
+  , char '('     ==> emit (Payload := BPayload) .lparen
+  , char ')'     ==> emit (Payload := BPayload) .rparen
+  , char '['     ==> emit (Payload := BPayload) .lbrack
+  , char ']'     ==> emit (Payload := BPayload) .rbrack
+  , char '{'     ==> emit (Payload := BPayload) .lbrace
+  , char '}'     ==> emit (Payload := BPayload) .rbrace
+  , char ','     ==> emit (Payload := BPayload) .comma
+  , char ':'     ==> emit (Payload := BPayload) .colon
+  , char ';'     ==> emit (Payload := BPayload) .semi
+  , char '.'     ==> emit (Payload := BPayload) .dot
+  , string "<-"  ==> emit (Payload := BPayload) .larrow
+  , string "->"  ==> emit (Payload := BPayload) .rarrow
+  , cmpR         ==> emitWithSpan (Payload := BPayload) .cmpOp (act% decodeCmpOp)
+  , string "||"  ==> emit (Payload := BPayload) .oror
+  , string "&&"  ==> emit (Payload := BPayload) .andand
+  , char '!'     ==> emit (Payload := BPayload) .bang
+  , char '^'     ==> emit (Payload := BPayload) .caret
+  , char '|'     ==> emit (Payload := BPayload) .pipe
+  , char '&'     ==> emit (Payload := BPayload) .amp
+  , char '+'     ==> emit (Payload := BPayload) .plus
+  , char '-'     ==> emitWithSpan (Payload := BPayload) .minus (act% spanStop)
+  , (char '*' |ᵣ char '/') ==> emitWithSpan (Payload := BPayload) .mulOp (act% decodeMulOp)
+  , strLit       ==> emitWithSpan (Payload := BPayload) .str (act% decodeStringSpan)
+  , dateLit      ==> emitWithSpan (Payload := BPayload) .date (act% parseDateSpan)
+  , plus digit   ==> emitWithSpan (Payload := BPayload) .nat (act% parseNatSpan)
+  , hexR         ==> emitWithSpan (Payload := BPayload) .hexBytes (act% decodeHexSpan)
+  , pkR          ==> emitWithSpan (Payload := BPayload) .pubKey (act% spanStr)
+  , varR         ==> emitWithSpan (Payload := BPayload) .var (act% spanDrop1)
+  , identR       ==> emitWithSpan (Payload := BPayload) .ident (act% spanStr)
   ]
 
-def biscuitTokGrammar : StagedGrammar OneTok OnePayload (Array SpanTok) :=
-  manyFoldL (act% pushTok) (const% (#[] : Array SpanTok)) (tok OneTok.tok)
+private def t {ctx : List Type} (k : BTok) : Hoas ctx SAct BTok BPayload (BPayload k) :=
+  Hoas.tok (Payload := BPayload) k
 
-compile_parser tokenizeBiscuit (biscuitLexer, biscuitTokGrammar)
+/-- Full Eclipse Biscuit v3.3 Datalog grammar using `Hoas.precedenceTable` for all 8 infix
+    expression levels + prefix `!` + postfix `.method(...)` / `[idx]` in a single compiled parser. -/
+def biscuitGrammar : StagedGrammar BTok BPayload RawInput :=
+  let nonLitIdentG : Hoas _ SAct BTok BPayload String :=
+    choice
+      [ t .ident
+      , t .kwTrusting $>> const% "trusting"
+      , act% stmtKwName  <$$> t .kwStmt
+      , act% quantKwName <$$> t .kwQuant
+      , t .kwOr       $>> const% "or"
+      ]
+  share nonLitIdentG fun nonLitIdentRef =>
+  let termG : Hoas _ SAct BTok BPayload RawTerm :=
+    fix fun term =>
+      let paramId := weaken nonLitIdentRef
+      let arrRest : Hoas _ SAct BTok BPayload (List RawTerm) :=
+        fix fun rest =>
+          let tm := weaken term
+          (t .rbrack $>> const% ([] : List RawTerm))
+          <|> (t .comma *>> ((t .rbrack $>> const% ([] : List RawTerm))
+                <|> (act% consTerm <$$> Hoas.seq tm rest)))
+      let arrTail : Hoas _ SAct BTok BPayload RawTerm :=
+        (t .rbrack $>> const% (RawTerm.array []))
+        <|> (act% mkArrayTerm <$$> Hoas.seq term arrRest)
+      let mapRest : Hoas _ SAct BTok BPayload (List (RawTerm × RawTerm)) :=
+        fix fun rest =>
+          let tm := weaken term
+          (t .rbrace $>> const% ([] : List (RawTerm × RawTerm)))
+          <|> (t .comma *>> ((t .rbrace $>> const% ([] : List (RawTerm × RawTerm)))
+                <|> (act% consEntry <$$> Hoas.seq (Hoas.seq (tm <<* t .colon) tm) rest)))
+      let setRest : Hoas _ SAct BTok BPayload (List RawTerm) :=
+        fix fun rest =>
+          let tm := weaken term
+          (t .rbrace $>> const% ([] : List RawTerm))
+          <|> (t .comma *>> ((t .rbrace $>> const% ([] : List RawTerm))
+                <|> (act% consTerm <$$> Hoas.seq tm rest)))
+      let braceAfterFirst : Hoas _ SAct BTok BPayload (RawTerm → RawTerm) :=
+        (act% mkMapTail <$$> (t .colon *>> Hoas.seq term mapRest))
+        <|> (act% mkSetTail <$$> setRest)
+      let braceTail : Hoas _ SAct BTok BPayload RawTerm :=
+        (t .rbrace $>> const% (RawTerm.map []))
+        <|> (t .comma *>> t .rbrace $>> const% (RawTerm.set []))
+        <|> (act% RawTerm.param <$$> (paramId <<* t .rbrace))
+        <|> (act% applyTermTail <$$> Hoas.seq term braceAfterFirst)
+      choice
+        [ act% RawTerm.var <$$> t .var
+        , act% RawTerm.str <$$> t .str
+        , act% RawTerm.date <$$> t .date
+        , act% mkPosInt <$$> t .nat
+        , act% mkNegInt <$$> Hoas.seq (t .minus) (t .nat)
+        , act% RawTerm.hex <$$> t .hexBytes
+        , act% RawTerm.bool <$$> t .kwBool
+        , t .kwNull $>> const% RawTerm.null
+        , t .lbrack *>> arrTail
+        , t .lbrace *>> braceTail
+        ]
+  share termG fun termRef =>
+  let predArgsG : Hoas _ SAct BTok BPayload (Array RawTerm) :=
+    between (t .lparen) (t .rparen)
+      (foldL1 (act% pushTerm) (act% singletonTerm <$$> termRef) (t .comma *>> termRef))
+  share predArgsG fun predArgsRef =>
+  let scopeG : Hoas _ SAct BTok BPayload RawScope :=
+    choice
+      [ act% RawScope.kw <$$> t .ident
+      , act% RawScope.pubKey <$$> t .pubKey
+      , act% RawScope.param <$$> (t .lbrace *>> weaken (weaken nonLitIdentRef) <<* t .rbrace)
+      ]
+  share scopeG fun scopeRef =>
+  let scopesG : Hoas _ SAct BTok BPayload (Array RawScope) :=
+    foldL1 (act% pushScope) (act% singletonScope <$$> scopeRef) (t .comma *>> scopeRef)
+  share scopesG fun scopesRef =>
+  let exprG : Hoas _ SAct BTok BPayload RawExpr :=
+    fix fun expr =>
+      let termInExpr := weaken (weaken (weaken (weaken termRef)))
+      let primary : Hoas _ SAct BTok BPayload RawExpr :=
+        (act% RawExpr.parens <$$> between (t .lparen) (t .rparen) expr)
+        <|> (act% RawExpr.term <$$> termInExpr)
+      let closureG : Hoas _ SAct BTok BPayload (Array String × RawExpr) :=
+        Hoas.seq
+          (foldL1 (act% pushStr) (act% singletonStr <$$> t .var) (t .comma *>> t .var))
+          (t .rarrow *>> expr)
+      let optArg : Hoas _ SAct BTok BPayload (Option RawExpr) :=
+        (t .rparen $>> const% (none : Option RawExpr))
+        <|> (act% Option.some <$$> (expr <<* t .rparen))
+      let methodCall : Hoas _ SAct BTok BPayload (RawExpr → RawExpr) :=
+        (act% mkPostQuant <$$> Hoas.seq (t .kwQuant) (between (t .lparen) (t .rparen) closureG))
+        <|> (act% mkPostMethod <$$> Hoas.seq (t .ident) (t .lparen *>> optArg))
+      let postOp : Hoas _ SAct BTok BPayload (RawExpr → RawExpr) :=
+        (t .dot *>> methodCall)
+        <|> (act% mkPostIndex <$$> (t .lbrack *>> expr <<* t .rbrack))
+      let preOp : Hoas _ SAct BTok BPayload (RawExpr → RawExpr) :=
+        t .bang $>> const% RawExpr.not
+      let levels : List (PrecLevel _ BTok BPayload RawExpr) :=
+        [ { assoc := .left,     ops := [t .oror   $>> const% (mkBinOp OpBinary.lazyOr)] }
+        , { assoc := .left,     ops := [t .andand $>> const% (mkBinOp OpBinary.lazyAnd)] }
+        , { assoc := .nonAssoc, ops := [act% mkBinOp <$$> t .cmpOp] }
+        , { assoc := .left,     ops := [t .caret  $>> const% (mkBinOp OpBinary.bitwiseXor)] }
+        , { assoc := .left,     ops := [t .pipe   $>> const% (mkBinOp OpBinary.bitwiseOr)] }
+        , { assoc := .left,     ops := [t .amp    $>> const% (mkBinOp OpBinary.bitwiseAnd)] }
+        , { assoc := .left,     ops := [t .plus   $>> const% (mkBinOp OpBinary.add), t .minus $>> const% (mkBinOp OpBinary.sub)] }
+        , { assoc := .left,     ops := [act% mkBinOp <$$> t .mulOp] }
+        ]
+      precedenceTable primary levels (prefixOp := some preOp) (postfixOp := some postOp)
+  share exprG fun exprRef =>
+  let bodyPredG : Hoas _ SAct BTok BPayload RawBodyItem :=
+    act% RawBodyItem.pred <$$>
+      (act% mkPred <$$>
+        Hoas.seq (weaken (weaken (weaken (weaken (weaken nonLitIdentRef))))) (weaken (weaken (weaken predArgsRef))))
+  let bodyItemG : Hoas _ SAct BTok BPayload RawBodyItem :=
+    bodyPredG <|> (act% RawBodyItem.expr <$$> exprRef)
+  share bodyItemG fun bodyItemRef =>
+  let ruleBodyG : Hoas _ SAct BTok BPayload RawRuleBody :=
+    act% mkRuleBody <$$>
+      Hoas.seq
+        (foldL1 (act% pushBodyItem) (act% singletonBodyItem <$$> bodyItemRef) (t .comma *>> bodyItemRef))
+        ((t .kwTrusting *>> weaken (weaken scopesRef)) <|> eps (const% (#[] : Array RawScope)))
+  share ruleBodyG fun bodyRef =>
+  let queriesG : Hoas _ SAct BTok BPayload (Array RawRuleBody) :=
+    foldL1 (act% pushBody) (act% singletonBody <$$> bodyRef) (t .kwOr *>> bodyRef)
+  share queriesG fun queriesRef =>
+  let predRuleTailG : Hoas _ SAct BTok BPayload (Array RawTerm × Option RawRuleBody) :=
+    Hoas.seq
+      (weaken (weaken (weaken (weaken (weaken (weaken predArgsRef))))))
+      ((act% Option.some <$$> (t .larrow *>> weaken bodyRef)) <|> eps (const% (none : Option RawRuleBody)))
+  share predRuleTailG fun predRuleTailRef =>
+  let qRef := weaken queriesRef
+  let nonStmtIdentG : Hoas _ SAct BTok BPayload String :=
+    choice
+      [ t .ident
+      , act% quantKwName <$$> t .kwQuant
+      , t .kwOr $>> const% "or"
+      ]
+  let subKwG : Hoas _ SAct BTok BPayload String :=
+    t .ident <|> (act% quantKwName <$$> t .kwQuant)
+  let nonTrustStmtG : Hoas _ SAct BTok BPayload RawStmt :=
+    (act% mkKwStmt <$$>
+      Hoas.seq (t .kwStmt)
+        ((act% mkKwPredTail <$$> predRuleTailRef)
+         <|> (act% mkKwQueryTail <$$> Hoas.seq subKwG qRef)))
+    <|> (act% mkNamedPredRule <$$> Hoas.seq nonStmtIdentG predRuleTailRef)
+  share nonTrustStmtG fun nonTrustStmtRef =>
+  let stmtCoreG : Hoas _ SAct BTok BPayload RawStmt :=
+    nonTrustStmtRef
+    <|> (t .kwTrusting *>> (act% (mkPredRuleTail "trusting") <$$> weaken predRuleTailRef))
+  share stmtCoreG fun stmtCoreRef =>
+  let manyStmtsG : Hoas _ SAct BTok BPayload (Array RawStmt) :=
+    manyFoldL (act% pushStmt) (const% (#[] : Array RawStmt)) (stmtCoreRef <<* t .semi)
+  share manyStmtsG fun manyStmtsRef =>
+  let scopesTop := weaken (weaken (weaken (weaken (weaken (weaken (weaken (weaken scopesRef)))))))
+  let predTailTop := weaken (weaken (weaken predRuleTailRef))
+  let nonTrustTop := weaken (weaken nonTrustStmtRef)
+  let stmtCoreTop := weaken stmtCoreRef
+  let progG : Hoas _ SAct BTok BPayload RawProgram :=
+    (t .kwTrusting *>>
+      ((act% mkProgWithScopes <$$> Hoas.seq (scopesTop <<* t .semi) manyStmtsRef)
+       <|> (act% mkTrustingFirstProg <$$> Hoas.seq (predTailTop <<* t .semi) manyStmtsRef)))
+    <|> (act% mkProgWithFirst <$$> Hoas.seq (nonTrustTop <<* t .semi) manyStmtsRef)
+    <|> eps (const% (RawProgram.mk #[] #[]))
+  let optSemi : Hoas _ SAct BTok BPayload Unit :=
+    (t .semi $>> const% ()) <|> epsUnit
+  let exprTop := weaken (weaken (weaken (weaken (weaken (weaken (weaken exprRef))))))
+  let termTop := weaken (weaken (weaken (weaken (weaken (weaken (weaken (weaken (weaken (weaken (weaken termRef))))))))))
+  choice
+    [ t .modeStmt *>> (act% RawInput.singleStmt <$$> (stmtCoreTop <<* optSemi))
+    , t .modeExpr *>> (act% RawInput.singleExpr <$$> exprTop)
+    , t .modeTerm *>> (act% RawInput.singleTerm <$$> termTop)
+    , act% RawInput.program <$$> progG
+    ]
 
-end Lex
+compile_parser parseRaw (biscuitLexer, biscuitGrammar)
 
-open Lex (TokKind SpanTok)
+end Raw
 
-/-! ### LL(1) Token Parser State & Helpers -/
+open Raw (StmtKw RawTerm RawExpr RawScope RawPred RawBodyItem RawRuleBody RawStmt RawProgram RawInput)
 
-private structure PState where
-  tokens  : Array SpanTok
-  pos     : Nat := 0
-  eofOff  : Nat := 0
+/-! ### Linear RC=1 Lowering, O(1) Symbol Interning, and Semantic Validation -/
+
+/-- Precomputed symbol-index map for the standard Biscuit v2/v3 default symbol table. -/
+private def defaultSymMap : Std.HashMap String UInt64 := Id.run do
+  let mut m : Std.HashMap String UInt64 := Std.HashMap.emptyWithCapacity Biscuit.Format.defaultSymbols.size
+  for h : i in [0 : Biscuit.Format.defaultSymbols.size] do
+    let s := Biscuit.Format.defaultSymbols[i]
+    if !m.contains s then
+      m := m.insert s i.toUInt64
+  return m
+
+private def buildSymMap (st : SymbolTable) : Std.HashMap String UInt64 := Id.run do
+  let mut m : Std.HashMap String UInt64 :=
+    if st.defaultSymbols == Biscuit.Format.defaultSymbols then
+      defaultSymMap
+    else Id.run do
+      let mut dm : Std.HashMap String UInt64 := Std.HashMap.emptyWithCapacity st.defaultSymbols.size
+      for h : i in [0 : st.defaultSymbols.size] do
+        let s := st.defaultSymbols[i]
+        if !dm.contains s then
+          dm := dm.insert s i.toUInt64
+      return dm
+  for h : i in [0 : st.symbols.size] do
+    let s := st.symbols[i]
+    if !m.contains s then
+      m := m.insert s (Biscuit.Format.defaultSymbolOffset + i).toUInt64
+  return m
+
+private structure LowerState where
   symbols : SymbolTable
+  symMap  : Std.HashMap String UInt64
   params  : Params := {}
 
-private abbrev ParserM := StateT PState (Except ParseError)
+private abbrev LowerM := EStateM ParseError LowerState
 
-private def curOffset : ParserM Nat := do
-  let st ← get
-  match st.tokens[st.pos]? with
-  | some tok => return tok.offset
-  | none => return st.eofOff
+@[inline] private def fail {α : Type} (msg : String) (offset : Nat := 0) : LowerM α :=
+  throw { offset := offset, message := msg }
 
-private def fail {α : Type} (msg : String) : ParserM α := do
-  throw { offset := ← curOffset, message := msg }
+/-- O(1) in-place symbol interning (linearly unpacks `LowerState` so `Array.push` and
+    `Std.HashMap.insert` operate at RC=1 with zero copying). -/
+@[inline] private def internSym (s : String) : LowerM UInt64 := fun st =>
+  match st.symMap[s]? with
+  | some idx => .ok idx st
+  | none =>
+      let ⟨⟨defSyms, userSyms, pks⟩, symMap, params⟩ := st
+      let idx := (Biscuit.Format.defaultSymbolOffset + userSyms.size).toUInt64
+      let userSyms' := userSyms.push s
+      let symMap' := symMap.insert s idx
+      .ok idx ⟨⟨defSyms, userSyms', pks⟩, symMap', params⟩
 
-private def peekAt? (delta : Nat := 0) : ParserM (Option SpanTok) := do
-  let st ← get
-  return st.tokens[st.pos + delta]?
-
-private def peekKind? (delta : Nat := 0) : ParserM (Option TokKind) := do
-  return (← peekAt? delta).map (·.kind)
-
-private def advance : ParserM Unit :=
-  modify fun st => { st with pos := st.pos + 1 }
-
-private def isEof : ParserM Bool := do
-  let st ← get
-  return st.pos ≥ st.tokens.size
-
-private def expectKind (k : TokKind) (label : String) : ParserM Unit := do
-  match ← peekKind? 0 with
-  | some got =>
-      if got == k then advance
-      else fail s!"expected {label}"
-  | none => fail s!"expected {label}, got end of input"
-
-private def tryKind (k : TokKind) : ParserM Bool := do
-  if (← peekKind? 0) == some k then
-    advance
-    return true
-  return false
-
-private def tryKeyword (kw : String) : ParserM Bool := do
-  if (← peekKind? 0) == some (.ident kw) then
-    advance
-    return true
-  return false
-
-/-- Match keyword `kw` provided the next token is not `(` (allowing predicates named `kw(...)`). -/
-private def tryKeywordNotCall (kw : String) : ParserM Bool := do
-  if (← peekKind? 0) == some (.ident kw) && (← peekKind? 1) != some .lparen then
-    advance
-    return true
-  return false
-
-private def internSym (s : String) : ParserM UInt64 := do
-  let st ← get
-  let (syms', idx) := st.symbols.intern s
-  set { st with symbols := syms' }
-  return idx
-
-private def internVar (s : String) : ParserM UInt32 := do
+@[inline] private def internVar (s : String) : LowerM UInt32 := do
   return (← internSym s).toUInt32
 
-private def internPk (pk : PublicKey) : ParserM Int64 := do
-  let st ← get
-  let (syms', idx) := st.symbols.internPublicKey pk
-  set { st with symbols := syms' }
-  return Int64.ofNat idx
-
-private def parseIdentTok : ParserM String := do
-  match ← peekKind? 0 with
-  | some (.ident s) => advance; return s
-  | some _ => fail "expected identifier"
-  | none => fail "expected identifier, got end of input"
-
-private def parseVarTok : ParserM UInt32 := do
-  match ← peekKind? 0 with
-  | some (.var s) => advance; internVar s
-  | some _ => fail "expected variable '$...'"
-  | none => fail "expected variable, got end of input"
+private def internPk (pk : PublicKey) : LowerM Int64 := fun st =>
+  let ⟨syms, symMap, params⟩ := st
+  let (syms', idx) := syms.internPublicKey pk
+  .ok (Int64.ofNat idx) ⟨syms', symMap, params⟩
 
 private partial def hasHomogeneousSets : Term → Bool
   | .set elems =>
@@ -463,7 +807,7 @@ private partial def hasHomogeneousSets : Term → Bool
   | .map entries => entries.all fun (_, v) => hasHomogeneousSets v
   | _ => true
 
-private partial def internParamValue (pv : ParamValue) : ParserM Term := do
+private partial def internParamValue (pv : ParamValue) : LowerM Term := do
   match pv with
   | .integer v => return .integer v
   | .string s => return .string (← internSym s)
@@ -511,114 +855,70 @@ private partial def internParamValue (pv : ParamValue) : ParserM Term := do
         out := out.push (mk, vt)
       return .map out
 
-/-! ### Term Parser -/
-
-private def toMapKey (t : Term) : ParserM MapKey :=
+@[inline] private def toMapKey (t : Term) : LowerM MapKey :=
   match t with
   | .integer i => return .integer i
   | .string s => return .string s
   | _ => fail "map keys must be strings or integers"
 
-private partial def parseTermM (allowVar : Bool := true) : ParserM Term := do
-  match ← peekAt? 0 with
-  | some ⟨_, .var name⟩ =>
+private partial def lowerTerm (allowVar : Bool) : RawTerm → LowerM Term
+  | .var name => do
       if !allowVar then fail "variables are not allowed here"
-      advance
       return .variable (← internVar name)
-  | some ⟨_, .str s⟩ =>
-      advance
-      return .string (← internSym s)
-  | some ⟨_, .date raw⟩ =>
-      advance
-      match parseDateString raw with
+  | .str s => return .string (← internSym s)
+  | .date res =>
+      match res with
       | .ok ts => return .date ts
       | .error msg => fail msg
-  | some ⟨_, .nat digits⟩ =>
-      advance
-      match parseInt64Digits false digits with
-      | .ok v => return .integer v
-      | .error msg => fail msg
-  | some ⟨mOff, .minus⟩ =>
-      match ← peekAt? 1 with
-      | some ⟨nOff, .nat digits⟩ =>
-          if nOff != mOff + 1 then fail "unexpected '-'"
-          advance; advance
-          match parseInt64Digits true digits with
-          | .ok v => return .integer v
-          | .error msg => fail msg
-      | _ => fail "unexpected '-'"
-  | some ⟨_, .hexBytes raw⟩ =>
-      advance
-      match decodeHex raw with
+  | .posInt val =>
+      if val > 9223372036854775807 then fail "integer literal out of Int64 range"
+      else return .integer (Int64.ofUInt64 val)
+  | .negInt minusEnd nat =>
+      if nat.start != minusEnd then fail "unexpected '-'" (minusEnd.toNat - 1)
+      else if nat.val > 9223372036854775808 then fail "integer literal out of Int64 range"
+      else return .integer (Int64.ofUInt64 (0 - nat.val))
+  | .hex res =>
+      match res with
       | .ok bs => return .bytes bs
       | .error msg => fail msg
-  | some ⟨_, .ident "true"⟩  => advance; return .bool true
-  | some ⟨_, .ident "false"⟩ => advance; return .bool false
-  | some ⟨_, .ident "null"⟩  => advance; return .null
-  | some ⟨_, .lbrack⟩ =>
-      advance
-      let mut elems : Array Term := #[]
-      if ← tryKind .rbrack then return .array elems
-      while true do
-        elems := elems.push (← parseTermM false)
-        if ← tryKind .comma then
-          if ← tryKind .rbrack then break
-        else
-          expectKind .rbrack "']'"
-          break
-      return .array elems
-  | some ⟨_, .lbrace⟩ =>
-      advance
-      -- Empty map `{}`
-      if ← tryKind .rbrace then return .map #[]
-      -- Empty set `{,}`
-      if ← tryKind .comma then
-        expectKind .rbrace "'}'"
-        return .set #[]
-      -- Template parameter `{param}` (bare non-literal identifier followed by `}`)
-      match ← peekKind? 0, ← peekKind? 1 with
-      | some (.ident name), some .rbrace =>
-          if name != "true" && name != "false" && name != "null" then
-            advance; advance
-            let st ← get
-            match st.params.terms.find? (fun (k, _) => k == name) with
-            | some (_, pv) =>
-                let t ← internParamValue pv
-                if !allowVar && !t.isConstant then fail "variables are not allowed here"
-                return t
-            | none => fail ("unbound parameter '{" ++ name ++ "}'")
-      | _, _ => pure ()
-      -- Non-empty map or set (collections cannot contain variables)
-      let first ← parseTermM false
-      if ← tryKind .colon then
-        let mk0 ← toMapKey first
-        let v0 ← parseTermM false
-        let mut entries : Array (MapKey × Term) := #[(mk0, v0)]
-        while ← tryKind .comma do
-          if (← peekKind? 0) == some .rbrace then break
-          let mk ← toMapKey (← parseTermM false)
-          if entries.any (fun (k, _) => k == mk) then fail "duplicate key in map literal"
-          expectKind .colon "':'"
-          let v ← parseTermM false
-          entries := entries.push (mk, v)
-        expectKind .rbrace "'}'"
-        return .map entries
-      else
-        if first.isSet then fail "sets cannot contain nested sets"
-        let firstTag := first.tagRank
-        let mut elems : Array Term := #[first]
-        while ← tryKind .comma do
-          if (← peekKind? 0) == some .rbrace then break
-          let elem ← parseTermM false
-          if elem.isSet then fail "sets cannot contain nested sets"
-          if elem.tagRank != firstTag then fail "set elements must have the same type"
-          if !elems.contains elem then elems := elems.push elem
-        expectKind .rbrace "'}'"
-        return .set elems
-  | some _ => fail "unexpected token while parsing term"
-  | none => fail "unexpected end of input while parsing term"
-
-/-! ### Expression Parser (Compiles to Reverse-Polish `Array Op`) -/
+  | .bool b => return .bool b
+  | .null => return .null
+  | .param name => do
+      let params := (← get).params.terms
+      match params.find? (fun (k, _) => k == name) with
+      | some (_, pv) =>
+          let t ← internParamValue pv
+          if !allowVar && !t.isConstant then fail "variables are not allowed here"
+          return t
+      | none => fail ("unbound parameter '{" ++ name ++ "}'")
+  | .array elems => do
+      let mut out : Array Term := #[]
+      for e in elems do
+        out := out.push (← lowerTerm false e)
+      return .array out
+  | .set elems => do
+      match elems with
+      | [] => return .set #[]
+      | e0 :: rest =>
+          let first ← lowerTerm false e0
+          if first.isSet then fail "sets cannot contain nested sets"
+          let firstTag := first.tagRank
+          let mut out : Array Term := #[first]
+          for e in rest do
+            let elem ← lowerTerm false e
+            if elem.isSet then fail "sets cannot contain nested sets"
+            if elem.tagRank != firstTag then fail "set elements must have the same type"
+            if !out.contains elem then out := out.push elem
+          return .set out
+  | .map entries => do
+      let mut out : Array (MapKey × Term) := #[]
+      for (k, v) in entries do
+        let mk ← toMapKey (← lowerTerm false k)
+        if out.any (fun (existing, _) => existing == mk) then
+          fail "duplicate key in map literal"
+        let vt ← lowerTerm false v
+        out := out.push (mk, vt)
+      return .map out
 
 private def binaryMethodOp? : String → Option OpBinary
   | "starts_with"  => some .prefixOp
@@ -630,107 +930,69 @@ private def binaryMethodOp? : String → Option OpBinary
   | "get"          => some .get
   | _              => none
 
-private def tryCmpOp : ParserM (Option OpBinary) := do
-  let op? : Option OpBinary := match ← peekKind? 0 with
-    | some .eq  => some .equal
-    | some .ne  => some .notEqual
-    | some .heq => some .heterogeneousEqual
-    | some .hne => some .heterogeneousNotEqual
-    | some .le  => some .lessOrEqual
-    | some .ge  => some .greaterOrEqual
-    | some .lt  => some .lessThan
-    | some .gt  => some .greaterThan
-    | _ => none
-  if op?.isSome then advance
-  return op?
+@[inline] private def isCmpOp : OpBinary → Bool
+  | .equal | .notEqual | .heterogeneousEqual | .heterogeneousNotEqual
+  | .lessOrEqual | .greaterOrEqual | .lessThan | .greaterThan => true
+  | _ => false
 
-mutual
+@[inline] private def isBareCmp : RawExpr → Bool
+  | .bin op _ _ => isCmpOp op
+  | _ => false
 
-private partial def parseExpr : ParserM (Array Op) := parseOr
-
-private partial def parseOr : ParserM (Array Op) := do
-  let mut lhs ← parseAnd
-  while ← tryKind .oror do
-    let rhs ← parseAnd
-    lhs := lhs ++ #[Op.closure #[] rhs, Op.binary .lazyOr]
-  return lhs
-
-private partial def parseAnd : ParserM (Array Op) := do
-  let mut lhs ← parseCmp
-  while ← tryKind .andand do
-    let rhs ← parseCmp
-    lhs := lhs ++ #[Op.closure #[] rhs, Op.binary .lazyAnd]
-  return lhs
-
-private partial def parseCmp : ParserM (Array Op) := do
-  let lhs ← parseBitXor
-  match ← tryCmpOp with
-  | none => return lhs
-  | some op =>
-      let rhs ← parseBitXor
-      let saved ← get
-      if (← tryCmpOp).isSome then
-        set saved
+private partial def lowerExprInto (e : RawExpr) (out : Array Op) : LowerM (Array Op) := do
+  match e with
+  | .term t => return out.push (.value (← lowerTerm true t))
+  | .parens inner =>
+      let out1 ← lowerExprInto inner out
+      return out1.push (.unary .parens)
+  | .not inner =>
+      let out1 ← lowerExprInto inner out
+      return out1.push (.unary .negate)
+  | .bin op lhs rhs =>
+      if isCmpOp op && (isBareCmp lhs || isBareCmp rhs) then
         fail "comparison operators are not associative; use parentheses"
-      return lhs ++ rhs ++ #[Op.binary op]
-
-private partial def parseBitXor : ParserM (Array Op) := do
-  let mut lhs ← parseBitOr
-  while ← tryKind .caret do
-    lhs := lhs ++ (← parseBitOr) ++ #[Op.binary .bitwiseXor]
-  return lhs
-
-private partial def parseBitOr : ParserM (Array Op) := do
-  let mut lhs ← parseBitAnd
-  while ← tryKind .pipe do
-    lhs := lhs ++ (← parseBitAnd) ++ #[Op.binary .bitwiseOr]
-  return lhs
-
-private partial def parseBitAnd : ParserM (Array Op) := do
-  let mut lhs ← parseAdd
-  while ← tryKind .amp do
-    lhs := lhs ++ (← parseAdd) ++ #[Op.binary .bitwiseAnd]
-  return lhs
-
-private partial def parseAdd : ParserM (Array Op) := do
-  let mut lhs ← parseMul
-  while true do
-    if ← tryKind .plus then
-      lhs := lhs ++ (← parseMul) ++ #[Op.binary .add]
-    else if ← tryKind .minus then
-      lhs := lhs ++ (← parseMul) ++ #[Op.binary .sub]
-    else break
-  return lhs
-
-private partial def parseMul : ParserM (Array Op) := do
-  let mut lhs ← parseUnary
-  while true do
-    if ← tryKind .mul then
-      lhs := lhs ++ (← parseUnary) ++ #[Op.binary .mul]
-    else if ← tryKind .div then
-      lhs := lhs ++ (← parseUnary) ++ #[Op.binary .div]
-    else break
-  return lhs
-
-private partial def parseUnary : ParserM (Array Op) := do
-  if ← tryKind .bang then
-    return (← parseUnary).push (.unary .negate)
-  parsePostfix
-
-private partial def parseClosure : ParserM (Array UInt32 × Array Op) := do
-  let mut params : Array UInt32 := #[← parseVarTok]
-  while ← tryKind .comma do
-    params := params.push (← parseVarTok)
-  expectKind .rarrow "'->'"
-  return (params, ← parseExpr)
-
-private partial def parsePostfix : ParserM (Array Op) := do
-  let mut acc ← parsePrimary
-  while true do
-    if ← tryKind .dot then
-      let mname ← parseIdentTok
-      expectKind .lparen "'('"
-      if mname.startsWith "extern::" then
+      match op with
+      | .lazyOr =>
+          let out1 ← lowerExprInto lhs out
+          let rhsOps ← lowerExprInto rhs #[]
+          return (out1.push (.closure #[] rhsOps)).push (.binary .lazyOr)
+      | .lazyAnd =>
+          let out1 ← lowerExprInto lhs out
+          let rhsOps ← lowerExprInto rhs #[]
+          return (out1.push (.closure #[] rhsOps)).push (.binary .lazyAnd)
+      | _ =>
+          let out1 ← lowerExprInto lhs out
+          let out2 ← lowerExprInto rhs out1
+          return out2.push (.binary op)
+  | .index base idx =>
+      let out1 ← lowerExprInto base out
+      let out2 ← lowerExprInto idx out1
+      return out2.push (.binary .get)
+  | .methodAll base params body =>
+      let out1 ← lowerExprInto base out
+      let mut pIds : Array UInt32 := Array.mkEmpty params.size
+      for p in params do
+        pIds := pIds.push (← internVar p)
+      let bodyOps ← lowerExprInto body #[]
+      return (out1.push (.closure pIds bodyOps)).push (.binary .all)
+  | .methodAny base params body =>
+      let out1 ← lowerExprInto base out
+      let mut pIds : Array UInt32 := Array.mkEmpty params.size
+      for p in params do
+        pIds := pIds.push (← internVar p)
+      let bodyOps ← lowerExprInto body #[]
+      return (out1.push (.closure pIds bodyOps)).push (.binary .any)
+  | .method base mname arg? =>
+      if mname == "try_or" then
+        match arg? with
+        | some fallback =>
+            let baseOps ← lowerExprInto base #[]
+            let out1 := out.push (.closure #[] baseOps)
+            let out2 ← lowerExprInto fallback out1
+            return out2.push (.binary .tryOr)
+        | none => fail "method '.try_or' requires an argument"
+      else if mname.startsWith "extern::" then
+        let out1 ← lowerExprInto base out
         let fnName := (mname.drop 8).toString
         match fnName.toList with
         | c :: rest =>
@@ -738,58 +1000,26 @@ private partial def parsePostfix : ParserM (Array Op) := do
               fail s!"invalid extern method name '{fnName}'"
         | [] => fail "expected function name after 'extern::'"
         let sym ← internSym fnName
-        if ← tryKind .rparen then
-          acc := acc.push (.unary (.ffi sym))
-        else
-          let arg ← parseExpr
-          expectKind .rparen "')'"
-          acc := acc ++ arg ++ #[.binary (.ffi sym)]
+        match arg? with
+        | none => return out1.push (.unary (.ffi sym))
+        | some arg =>
+            let out2 ← lowerExprInto arg out1
+            return out2.push (.binary (.ffi sym))
       else
-        match mname with
-        | "length" =>
-            expectKind .rparen "')'"
-            acc := acc.push (.unary .length)
-        | "type" =>
-            expectKind .rparen "')'"
-            acc := acc.push (.unary .typeOf)
-        | "try_or" =>
-            let fallback ← parseExpr
-            expectKind .rparen "')'"
-            acc := #[Op.closure #[] acc] ++ fallback ++ #[.binary .tryOr]
-        | "all" =>
-            let (params, body) ← parseClosure
-            expectKind .rparen "')'"
-            acc := acc ++ #[Op.closure params body, .binary .all]
-        | "any" =>
-            let (params, body) ← parseClosure
-            expectKind .rparen "')'"
-            acc := acc ++ #[Op.closure params body, .binary .any]
-        | _ =>
+        let out1 ← lowerExprInto base out
+        match mname, arg? with
+        | "length", none => return out1.push (.unary .length)
+        | "type", none => return out1.push (.unary .typeOf)
+        | _, some arg =>
             match binaryMethodOp? mname with
             | some binOp =>
-                let arg ← parseExpr
-                expectKind .rparen "')'"
-                acc := acc ++ arg ++ #[.binary binOp]
+                let out2 ← lowerExprInto arg out1
+                return out2.push (.binary binOp)
             | none => fail s!"unknown method '.{mname}'"
-    else if ← tryKind .lbrack then
-      let idx ← parseExpr
-      expectKind .rbrack "']'"
-      acc := acc ++ idx ++ #[.binary .get]
-    else break
-  return acc
+        | _, none =>
+            fail s!"unknown method '.{mname}'"
 
-private partial def parsePrimary : ParserM (Array Op) := do
-  if ← tryKind .lparen then
-    let inner ← parseExpr
-    expectKind .rparen "')'"
-    return inner.push (.unary .parens)
-  return #[.value (← parseTermM true)]
-
-end
-
-/-! ### Predicates, Scopes, Rules, Checks, and Policies -/
-
-private def parsePubKeyRaw (raw : String) : ParserM PublicKey := do
+private def parsePubKeyRaw (raw : String) : LowerM PublicKey := do
   let (alg, hexStr) ←
     if raw.startsWith "ed25519/" then pure (Algorithm.ed25519, (raw.drop 8).toString)
     else if raw.startsWith "secp256r1/" then pure (Algorithm.secp256r1, (raw.drop 10).toString)
@@ -801,161 +1031,138 @@ private def parsePubKeyRaw (raw : String) : ParserM PublicKey := do
       return { algorithm := alg, bytes := bs }
   | .error msg => fail msg
 
-private def parseScope : ParserM Scope := do
-  match ← peekKind? 0 with
-  | some (.ident "authority") => advance; return .authority
-  | some (.ident "previous")  => advance; return .previous
-  | some (.pubKey raw) =>
-      advance
-      return .publicKey (← internPk (← parsePubKeyRaw raw))
-  | some .lbrace =>
-      advance
-      let name ← parseIdentTok
-      expectKind .rbrace "'}'"
-      let st ← get
-      match st.params.publicKeys.find? (fun (k, _) => k == name) with
+private def lowerScope : RawScope → LowerM Scope
+  | .kw "authority" => return .authority
+  | .kw "previous"  => return .previous
+  | .kw _           => fail "expected scope ('authority', 'previous', '<alg>/<hex>', or '{param}')"
+  | .pubKey raw     => return .publicKey (← internPk (← parsePubKeyRaw raw))
+  | .param name => do
+      let pks := (← get).params.publicKeys
+      match pks.find? (fun (k, _) => k == name) with
       | some (_, pk) => return .publicKey (← internPk pk)
       | none => fail ("unbound public key parameter '{" ++ name ++ "}'")
-  | _ => fail "expected scope ('authority', 'previous', '<alg>/<hex>', or '{param}')"
 
-private def parseScopes : ParserM (Array Scope) := do
-  let mut scopes : Array Scope := #[← parseScope]
-  while ← tryKind .comma do
-    scopes := scopes.push (← parseScope)
-  return scopes
+private def lowerScopes (raw : Array RawScope) : LowerM (Array Scope) := do
+  let mut out : Array Scope := Array.mkEmpty raw.size
+  for s in raw do
+    out := out.push (← lowerScope s)
+  return out
 
-private def parsePredicate (allowVar : Bool := true) : ParserM Predicate := do
-  let name ← parseIdentTok
-  let sym ← internSym name
-  expectKind .lparen "'('"
-  if (← peekKind? 0) == some .rparen then
-    fail s!"predicate '{name}' must have at least one term"
-  let mut terms : Array Term := #[← parseTermM allowVar]
-  while ← tryKind .comma do
-    terms := terms.push (← parseTermM allowVar)
-  expectKind .rparen "')'"
+private def lowerPred (allowVar : Bool) (p : RawPred) : LowerM Predicate := do
+  let sym ← internSym p.name
+  let mut terms : Array Term := Array.mkEmpty p.terms.size
+  for t in p.terms do
+    terms := terms.push (← lowerTerm allowVar t)
   return { name := sym, terms := terms }
 
-private def looksLikePredicate : ParserM Bool := do
-  match ← peekKind? 0, ← peekKind? 1 with
-  | some (.ident _), some .lparen => return true
-  | _, _ => return false
-
-private def parseRuleBody : ParserM (Array Predicate × Array Expression × Array Scope) := do
+private def lowerRuleBody (rb : RawRuleBody) : LowerM (Array Predicate × Array Expression × Array Scope) := do
   let mut preds : Array Predicate := #[]
   let mut exprs : Array Expression := #[]
-  while true do
-    if ← looksLikePredicate then
-      preds := preds.push (← parsePredicate true)
-    else
-      exprs := exprs.push { ops := ← parseExpr }
-    if !(← tryKind .comma) then break
-  let scopes ←
-    if ← tryKeywordNotCall "trusting" then parseScopes
-    else pure #[]
+  for item in rb.items do
+    match item with
+    | .pred p => preds := preds.push (← lowerPred true p)
+    | .expr e => exprs := exprs.push { ops := ← lowerExprInto e #[] }
+  let scopes ← lowerScopes rb.scopes
   return (preds, exprs, scopes)
 
-private def parseQueries : ParserM (Array Rule) := do
+private def lowerQueries (raw : Array RawRuleBody) : LowerM (Array Rule) := do
   let querySym ← internSym "query"
-  let mkQuery (b : Array Predicate) (e : Array Expression) (s : Array Scope) : Rule :=
-    { head := { name := querySym, terms := #[] }, body := b, expressions := e, scopes := s }
-  let (b0, e0, s0) ← parseRuleBody
-  let mut queries : Array Rule := #[mkQuery b0 e0 s0]
-  while ← tryKeywordNotCall "or" do
-    let (bi, ei, si) ← parseRuleBody
-    queries := queries.push (mkQuery bi ei si)
-  return queries
+  let mut out : Array Rule := Array.mkEmpty raw.size
+  for rb in raw do
+    let (b, e, s) ← lowerRuleBody rb
+    out := out.push { head := { name := querySym, terms := #[] }, body := b, expressions := e, scopes := s }
+  return out
 
-private def parseCheckInner : ParserM Check := do
-  if ← tryKeywordNotCall "check" then
-    let kind ←
-      if ← tryKeyword "if" then pure CheckKind.one
-      else if ← tryKeyword "all" then pure CheckKind.all
-      else fail "expected 'if' or 'all' after 'check'"
-    return { queries := ← parseQueries, kind := kind }
-  else if ← tryKeywordNotCall "reject" then
-    if !(← tryKeyword "if") then fail "expected 'if' after 'reject'"
-    return { queries := ← parseQueries, kind := .reject }
-  else
-    fail "expected 'check if', 'check all', or 'reject if'"
+private def lowerCheckClause (kw : StmtKw) (sub : String) (qs : Array RawRuleBody) : LowerM Check := do
+  let kind ← match kw, sub with
+    | .check, "if"  => pure CheckKind.one
+    | .check, "all" => pure CheckKind.all
+    | .check, _     => fail "expected 'if' or 'all' after 'check'"
+    | .reject, "if" => pure CheckKind.reject
+    | .reject, _    => fail "expected 'if' after 'reject'"
+    | _, _          => fail "expected 'check if', 'check all', or 'reject if'"
+  return { queries := ← lowerQueries qs, kind := kind }
 
-private def parsePolicyInner : ParserM Policy := do
-  let kind ←
-    if ← tryKeywordNotCall "allow" then pure PolicyKind.allow
-    else if ← tryKeywordNotCall "deny" then pure PolicyKind.deny
-    else fail "expected 'allow if' or 'deny if'"
-  if !(← tryKeyword "if") then fail "expected 'if' in policy"
-  return { queries := ← parseQueries, kind := kind }
+private def lowerPolicyClause (kw : StmtKw) (sub : String) (qs : Array RawRuleBody) : LowerM Policy := do
+  let kind ← match kw, sub with
+    | .allow, "if" => pure PolicyKind.allow
+    | .deny, "if"  => pure PolicyKind.deny
+    | .allow, _ | .deny, _ => fail "expected 'if' in policy"
+    | _, _         => fail "expected 'allow if' or 'deny if'"
+  return { queries := ← lowerQueries qs, kind := kind }
 
-private def parseRuleInner : ParserM Rule := do
-  let head ← parsePredicate true
-  expectKind .larrow "'<-'"
-  let (body, exprs, scopes) ← parseRuleBody
-  return { head := head, body := body, expressions := exprs, scopes := scopes }
-
-private def expectEof (allowTrailingSemi : Bool := false) : ParserM Unit := do
-  if allowTrailingSemi then discard <| tryKind .semi
-  if !(← isEof) then fail "unexpected trailing token"
-
-private def parseStatements (allowPolicies : Bool) :
-    ParserM (Array Scope × Array Fact × Array Rule × Array Check × Array Policy) := do
-  let mut blockScopes : Array Scope := #[]
+private def lowerProgram (allowPolicies : Bool) (prog : RawProgram) :
+    LowerM (Array Scope × Array Fact × Array Rule × Array Check × Array Policy) := do
+  let scopes ← lowerScopes prog.scopes
   let mut facts : Array Fact := #[]
   let mut rules : Array Rule := #[]
   let mut checks : Array Check := #[]
   let mut policies : Array Policy := #[]
-  if ← tryKeywordNotCall "trusting" then
-    blockScopes ← parseScopes
-    expectKind .semi "';'"
-  while !(← isEof) do
-    let saved ← get
-    if ← tryKeywordNotCall "trusting" then
-      fail "block-level 'trusting' declaration must appear before statements"
-    else if (← tryKeywordNotCall "check") || (← tryKeywordNotCall "reject") then
-      set saved
-      checks := checks.push (← parseCheckInner)
-    else if (← tryKeywordNotCall "allow") || (← tryKeywordNotCall "deny") then
-      if !allowPolicies then
-        set saved
-        fail "allow/deny policies are only permitted in authorizers, not blocks"
-      set saved
-      policies := policies.push (← parsePolicyInner)
-    else
-      let pred ← parsePredicate true
-      if ← tryKind .larrow then
-        let (body, exprs, scopes) ← parseRuleBody
-        rules := rules.push { head := pred, body := body, expressions := exprs, scopes := scopes }
-      else
+  for stmt in prog.stmts do
+    match stmt with
+    | .factOrRule head none =>
+        let pred ← lowerPred true head
         if pred.terms.any (fun t => !t.isConstant) then
           fail "facts cannot contain variables"
         facts := facts.push { predicate := pred }
-    expectKind .semi "';'"
-  return (blockScopes, facts, rules, checks, policies)
+    | .factOrRule head (some rb) =>
+        let pred ← lowerPred true head
+        let (body, exprs, rScopes) ← lowerRuleBody rb
+        rules := rules.push { head := pred, body := body, expressions := exprs, scopes := rScopes }
+    | .kwClause .check sub qs | .kwClause .reject sub qs =>
+        let kw := match stmt with | .kwClause k _ _ => k | _ => .check
+        checks := checks.push (← lowerCheckClause kw sub qs)
+    | .kwClause .allow sub qs | .kwClause .deny sub qs =>
+        if !allowPolicies then
+          fail "allow/deny policies are only permitted in authorizers, not blocks"
+        let kw := match stmt with | .kwClause k _ _ => k | _ => .allow
+        policies := policies.push (← lowerPolicyClause kw sub qs)
+  return (scopes, facts, rules, checks, policies)
 
 /-! ### Public Parser Entry Points -/
 
-private def runParser {α : Type} (input : String) (st : SymbolTable) (params : Params)
-    (p : ParserM α) : Except ParseError (α × SymbolTable) := do
-  let bs := input.toUTF8
-  let tokens ← match Lex.tokenizeBiscuit bs with
-    | .ok ts => .ok ts
-    | .error e => .error { offset := e.offset, message := s!"unexpected {e.found}" }
-  match p.run { tokens := tokens, eofOff := bs.size, symbols := st, params := params } with
-  | .ok (val, finalSt) => .ok (val, finalSt.symbols)
-  | .error e => .error e
+private def runLower {α : Type} (st : SymbolTable) (params : Params) (m : LowerM α) :
+    Except ParseError (α × SymbolTable) :=
+  match m { symbols := st, symMap := buildSymMap st, params := params } with
+  | .ok val finalSt => .ok (val, finalSt.symbols)
+  | .error e _ => .error e
+
+private def prefixTag (tag : UInt8) (input : String) : ByteArray :=
+  let src := input.toUTF8
+  let out := ByteArray.emptyWithCapacity (src.size + 1)
+  (out.push tag) ++ src
+
+private def parseWithTag {α : Type} (tag : UInt8) (input : String)
+    (st : SymbolTable) (params : Params) (k : RawInput → LowerM α) :
+    Except ParseError (α × SymbolTable) := do
+  let bs := prefixTag tag input
+  let raw ← match Raw.parseRaw bs with
+    | .ok v => .ok v
+    | .error e => .error { offset := e.offset - 1, message := s!"unexpected {e.found}" }
+  runLower st params (k raw)
 
 /-- Parse a complete Biscuit block source (optional `trusting ...;`, facts, rules, checks). -/
 def parseBlock (input : String) (st : SymbolTable := .empty) (params : Params := {}) :
     Except ParseError ParsedBlock := do
+  let bs := input.toUTF8
+  let raw ← match Raw.parseRaw bs with
+    | .ok (.program p) => .ok p
+    | .ok _ => .error { offset := 0, message := "unexpected control byte" }
+    | .error e => .error { offset := e.offset, message := s!"unexpected {e.found}" }
   let ((scopes, facts, rules, checks, _), syms) ←
-    runParser input st params (parseStatements (allowPolicies := false))
+    runLower st params (lowerProgram (allowPolicies := false) raw)
   return { symbols := syms, scopes := scopes, facts := facts, rules := rules, checks := checks }
 
 /-- Parse a complete Biscuit authorizer source (optional `trusting ...;`, facts, rules, checks, policies). -/
 def parseAuthorizer (input : String) (st : SymbolTable := .empty) (params : Params := {}) :
     Except ParseError ParsedAuthorizer := do
+  let bs := input.toUTF8
+  let raw ← match Raw.parseRaw bs with
+    | .ok (.program p) => .ok p
+    | .ok _ => .error { offset := 0, message := "unexpected control byte" }
+    | .error e => .error { offset := e.offset, message := s!"unexpected {e.found}" }
   let ((scopes, facts, rules, checks, policies), syms) ←
-    runParser input st params (parseStatements (allowPolicies := true))
+    runLower st params (lowerProgram (allowPolicies := true) raw)
   return {
     symbols := syms
     scopes := scopes
@@ -968,50 +1175,49 @@ def parseAuthorizer (input : String) (st : SymbolTable := .empty) (params : Para
 /-- Parse a single ground fact (trailing `;` optional). -/
 def parseFact (input : String) (st : SymbolTable := .empty) (params : Params := {}) :
     Except ParseError (Fact × SymbolTable) :=
-  runParser input st params do
-    let f : Fact := { predicate := ← parsePredicate false }
-    expectEof (allowTrailingSemi := true)
-    return f
+  parseWithTag 0x01 input st params fun
+    | .singleStmt (.factOrRule head none) => do
+        return { predicate := ← lowerPred false head }
+    | _ => fail "expected fact"
 
 /-- Parse a single Datalog rule (trailing `;` optional). -/
 def parseRule (input : String) (st : SymbolTable := .empty) (params : Params := {}) :
     Except ParseError (Rule × SymbolTable) :=
-  runParser input st params do
-    let r ← parseRuleInner
-    expectEof (allowTrailingSemi := true)
-    return r
+  parseWithTag 0x01 input st params fun
+    | .singleStmt (.factOrRule head (some rb)) => do
+        let pred ← lowerPred true head
+        let (body, exprs, scopes) ← lowerRuleBody rb
+        return { head := pred, body := body, expressions := exprs, scopes := scopes }
+    | _ => fail "expected rule"
 
 /-- Parse a single check (`check if`, `check all`, or `reject if`; trailing `;` optional). -/
 def parseCheck (input : String) (st : SymbolTable := .empty) (params : Params := {}) :
     Except ParseError (Check × SymbolTable) :=
-  runParser input st params do
-    let c ← parseCheckInner
-    expectEof (allowTrailingSemi := true)
-    return c
+  parseWithTag 0x01 input st params fun
+    | .singleStmt (.kwClause kw sub qs) => lowerCheckClause kw sub qs
+    | _ => fail "expected 'check if', 'check all', or 'reject if'"
 
 /-- Parse a single authorizer policy (`allow if` or `deny if`; trailing `;` optional). -/
 def parsePolicy (input : String) (st : SymbolTable := .empty) (params : Params := {}) :
     Except ParseError (Policy × SymbolTable) :=
-  runParser input st params do
-    let p ← parsePolicyInner
-    expectEof (allowTrailingSemi := true)
-    return p
+  parseWithTag 0x01 input st params fun
+    | .singleStmt (.kwClause kw sub qs) => lowerPolicyClause kw sub qs
+    | _ => fail "expected 'allow if' or 'deny if'"
 
 /-- Parse a single expression into reverse-Polish `Expression` opcodes. -/
 def parseExpression (input : String) (st : SymbolTable := .empty) (params : Params := {}) :
     Except ParseError (Expression × SymbolTable) :=
-  runParser input st params do
-    let ops ← parseExpr
-    expectEof (allowTrailingSemi := false)
-    return { ops := ops }
+  parseWithTag 0x02 input st params fun
+    | .singleExpr e => do
+        return { ops := ← lowerExprInto e #[] }
+    | _ => fail "expected expression"
 
 /-- Parse a single Datalog term. -/
 def parseTerm (input : String) (st : SymbolTable := .empty) (params : Params := {}) :
     Except ParseError (Term × SymbolTable) :=
-  runParser input st params do
-    let t ← parseTermM true
-    expectEof (allowTrailingSemi := false)
-    return t
+  parseWithTag 0x03 input st params fun
+    | .singleTerm t => lowerTerm true t
+    | _ => fail "expected term"
 
 /-! ### Pretty-Printer -/
 
