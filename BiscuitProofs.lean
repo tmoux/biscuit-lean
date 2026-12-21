@@ -1,3 +1,4 @@
+import BiscuitProofs.Crypto.PayloadInjectivity
 import BiscuitProofs.Crypto.ChainSecurity
 import BiscuitProofs.Format.CodecSoundness
 import BiscuitProofs.Datalog.Monotonicity
