@@ -77,7 +77,7 @@ def createAuthority {m : Type → Type} [Monad m] (suite : SignatureSuite m)
       proof := .nextSecret nextKp.secretKey.bytes
     }
 
-private def appendSignedBlock {m : Type → Type} [Monad m] (suite : SignatureSuite m)
+def appendSignedBlock {m : Type → Type} [Monad m] (suite : SignatureSuite m)
     (tok : RawToken) (blockData : ByteArray) (externalSig : Option ExternalSignature)
     (nextAlg : Algorithm) (sigVersion : UInt32) : m (Except CryptoError RawToken) :=
   ExceptT.run do
