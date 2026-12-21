@@ -456,6 +456,158 @@ private def testLibraryE2E : IO Unit := do
       |>.addCode "a(1); a(2); a(3); check if a($x), $x == 3; allow if true;") (fmtAuthErr {})
   assertTrue "maxSteps enforced" (tinyStepAuth.authorize == .deny (.datalog .tooManySteps))
 
+/-! ### Part 4: Security, Parser, Validation, FFI & Stateful Authorizer Regressions -/
+
+private def testRegressions : IO Unit := do
+  let suite := BiscuitExtern.suite
+
+  -- 1. C FFI boundary error paths (wrong lengths, malformed DER, off-curve SEC1, clean error queue)
+  for alg in [Algorithm.ed25519, Algorithm.secp256r1, Algorithm.secp384r1] do
+    let badSk : SecretKey := { algorithm := alg, bytes := ByteArray.mk #[1, 2, 3] }
+    assertTrue s!"ffi/{algName alg} short sk rejected" (suite.publicFromSk badSk |>.isOk |>.not)
+    let badPk : PublicKey := { algorithm := alg, bytes := ByteArray.mk #[1, 2, 3] }
+    assertTrue s!"ffi/{algName alg} short pk verify rejected"
+      (suite.verify badPk "msg".toUTF8 (ByteArray.mk #[0, 1]) |>.isOk |>.not)
+    let kp ← expectOk s!"ffi/{algName alg} keygen" (← suite.keygen alg) (reprStr ·)
+    let sig ← expectOk s!"ffi/{algName alg} sign" (← suite.sign kp.secretKey "hello".toUTF8) (reprStr ·)
+    -- Wrong message returns `.ok false` and leaves OpenSSL error queue clean
+    assertTrue s!"ffi/{algName alg} wrong msg == ok false"
+      (match suite.verify kp.publicKey "wrong".toUTF8 sig with | .ok false => true | _ => false)
+    assertTrue s!"ffi/{algName alg} valid verify still ok true after failure"
+      (match suite.verify kp.publicKey "hello".toUTF8 sig with | .ok true => true | _ => false)
+    let h256 := suite.sha256 "hello".toUTF8
+    assertTrue s!"ffi/{algName alg} sha256 non-zero after verify failure"
+      (h256.size == 32 && h256.data.any (· != 0))
+    match alg with
+    | .ed25519 => pure ()
+    | .secp256r1 | .secp384r1 =>
+        let badDer := ByteArray.mk #[0x30, 0x03, 0x02, 0x01, 0x00]
+        assertTrue s!"ffi/{algName alg} malformed DER rejected"
+          (match suite.verify kp.publicKey "hello".toUTF8 badDer with | .ok true => false | _ => true)
+        -- 0x02 followed by all 0xFF bytes is out of field range (invalid/off-curve SEC1 point)
+        let badSec1 := ByteArray.mk ((0x02 : UInt8) :: List.replicate (alg.publicKeySize - 1) (0xFF : UInt8)).toArray
+        assertTrue s!"ffi/{algName alg} off-curve SEC1 rejected"
+          (suite.verify { algorithm := alg, bytes := badSec1 } "hello".toUTF8 sig |>.isOk |>.not)
+
+  -- 2. Parser & AST edge cases (Biscuit v3.3 alignment)
+  for okCode in ["_foo(1);", ":foo(1);", ":(1);", "a({\"k\":true});", "a({\"k\":1});",
+      "a(\"x\\ny\");", "a(2024-01-01T00:00:00Z);"] do
+    assertTrue s!"parser accepts [{okCode}]" (parseBlock okCode |>.isOk)
+  for badCode in ["a(hex:);", "a(hex:01_02);", "a(hex:gg);", "a({[1], [2]});",
+      "a({1, \"x\"});", "a({{1}});", "a(\"x\\ry\");", "a(\"x\\ty\");", "a(\"x\\0y\");",
+      "a(10000-01-01T00:00:00Z);", "b($y) <- a($x);", "check if a($x), $z == 1;"] do
+    assertTrue s!"parser rejects [{badCode}]" (parseBlock badCode |>.isOk |>.not)
+  -- Direct parseDateRange bounds safety on truncated inputs
+  assertTrue "parseDateRange rejects truncated tz"
+    (parseDateRange "2024-01-01T00:00:00+".toUTF8 0 20 |>.isOk |>.not)
+  assertTrue "parseDateRange rejects 5-digit year"
+    (parseDateRange "10000-01-01T00:00:00Z".toUTF8 0 21 |>.isOk |>.not)
+  -- printFact escapes newline cleanly so it round-trips through parseFact
+  let (nlFact, nlSt) ← expectOk "parseFact newline" (parseFact "a(\"line1\\nline2\")") (reprStr ·)
+  let nlPrinted := printFact nlSt nlFact
+  assertTrue "printFact escapes newline" (nlPrinted == "a(\"line1\\nline2\")")
+  assertTrue "parseFact round-trips escaped newline" (parseFact nlPrinted |>.isOk)
+  -- Wire-level Term.validate enforces set homogeneity and forbids arrays inside sets
+  assertTrue "Term.validate rejects array in set"
+    (match Term.validate (.set #[.array #[.integer 1]]) with | .error .arrayInSet => true | _ => false)
+  assertTrue "Term.validate rejects heterogeneous set"
+    (match Term.validate (.set #[.integer 1, .string 0]) with | .error .heterogeneousSet => true | _ => false)
+  -- Authorizer rejects top-level `trusting previous;`
+  assertTrue "parseAuthorizer rejects top-level trusting previous"
+    (parseAuthorizer "trusting previous; allow if true;" |>.isOk |>.not)
+
+  -- 3. Construction, policies, snapshot validation & block version-feature gating
+  let rootKp ← expectOk "reg keygen" (← suite.keygen .secp384r1) (reprStr ·)
+  let extKp  ← expectOk "reg ext keygen" (← suite.keygen .secp384r1) (reprStr ·)
+  assertTrue "createToken rejects invalid version 2"
+    ((← createToken suite rootKp.secretKey "a(1);" (version := 2)) |>.isOk |>.not)
+  assertTrue "createToken rejects v3 block with v6 reject-if"
+    ((← createToken suite rootKp.secretKey "reject if a(1);" (version := 3)) |>.isOk |>.not)
+  assertTrue "createToken rejects v3 block with v4 check-all"
+    ((← createToken suite rootKp.secretKey "check all a(1);" (version := 3)) |>.isOk |>.not)
+  let tok0 ← expectOk "reg createToken v3"
+    (← createToken suite rootKp.secretKey "a(1);" (version := 3)) (fmtAuthErr {})
+  let req0 ← expectOk "reg 3p req" (createThirdPartyRequest tok0) (fmtAuthErr {})
+  assertTrue "createThirdPartyBlock rejects v4"
+    ((← createThirdPartyBlock suite req0 extKp.secretKey "b(1);" (version := 4)) |>.isOk |>.not)
+  -- Snapshot rejects duplicate/default-overlapping symbols and authorizer `previous` scope
+  let badSnapDup : Protobuf.AuthorizerSnapshot := {
+    Authorizer.empty.toSnapshot with
+    world := { Authorizer.empty.toSnapshot.world with symbols := #["read"] }
+  }
+  assertTrue "fromSnapshot rejects default-table overlap symbol"
+    (Authorizer.fromSnapshot badSnapDup |>.isOk |>.not)
+  let badSnapPrev : Protobuf.AuthorizerSnapshot := {
+    Authorizer.empty.toSnapshot with
+    world := {
+      Authorizer.empty.toSnapshot.world with
+      authorizerBlock := { Authorizer.empty.toSnapshot.world.authorizerBlock with scope := #[.previous] }
+    }
+  }
+  assertTrue "fromSnapshot rejects authorizer previous scope"
+    (match Authorizer.fromSnapshot badSnapPrev with | .error .invalidAuthorizerScope => true | _ => false)
+
+  -- 4. Stateful Authorizer mutations reset stale world & converged snapshot re-evaluation
+  let mutAuth0 ← expectOk "mutAuth0" (Authorizer.empty.addCode "a(1); allow if a(1);") (fmtAuthErr {})
+  let (mutAuth1, dec1) := mutAuth0.evaluate
+  assertTrue "mutAuth1 allow(0)" (dec1 == .allow 0)
+  let mutAuth2 ← expectOk "mutAuth2 addCode" (mutAuth1.addCode "extra(42);") (fmtAuthErr mutAuth1.symbols)
+  let qExtra ← expectOk "mutAuth2 query sees newly added fact"
+    (mutAuth2.queryCode "out($x) <- extra($x)") (fmtAuthErr mutAuth2.symbols)
+  assertTrue "mutAuth2 query returned extra(42)" (qExtra.size == 1)
+
+  -- Converged snapshot at maxIterations == 1 re-evaluates without failing .tooManyIterations
+  let tightAuth ← expectOk "tightAuth"
+    ((Authorizer.empty.withLimits { maxFacts := 100, maxIterations := 1, maxTimeMs := 1000, maxSteps := some 1000 })
+      |>.addCode "a(1); allow if a(1);") (fmtAuthErr {})
+  let (tightDone, tightDec) := tightAuth.evaluate
+  assertTrue "tightAuth allow(0)" (tightDec == .allow 0)
+  let tightRestored ← expectOk "tightRestored"
+    (Authorizer.fromSnapshotBytes tightDone.toSnapshotBytes) (fmtAuthErr {})
+  assertTrue "converged snapshot re-evaluates cleanly at maxIterations=1"
+    (tightRestored.authorize == .allow 0)
+
+  -- 5. secp384r1 negative tamper, strip, transplant & block-0 external signature checks
+  let tok384_0 ← expectOk "384 create"
+    (← createToken suite rootKp.secretKey "right(\"doc\", \"read\");") (fmtAuthErr {})
+  let tok384_1 ← expectOk "384 attenuate"
+    (← attenuateToken suite tok384_0 "check if operation(\"read\");") (fmtAuthErr {})
+  let req384 ← expectOk "384 3p req" (createThirdPartyRequest tok384_1) (fmtAuthErr {})
+  let c384 ← expectOk "384 3p create"
+    (← createThirdPartyBlock suite req384 extKp.secretKey "ext_verified(true);") (fmtAuthErr {})
+  let tok384_2 ← expectOk "384 3p append"
+    (← appendThirdPartyBlock suite tok384_1 c384 (some extKp.publicKey)) (fmtAuthErr {})
+  let tok384_S ← expectOk "384 seal" (← sealToken suite tok384_2) (fmtAuthErr {})
+  -- Tamper authority block bytes
+  let tampered384 : RawToken := {
+    tok384_S.raw with
+    authority := { tok384_S.raw.authority with block := tok384_S.raw.authority.block.push 0x00 }
+  }
+  assertTrue "384 tampered authority fails invalidSignature 0"
+    (match parseToken suite rootKp.publicKey (encodeRawToken tampered384) with
+     | .error (.crypto (.invalidSignature 0)) => true | _ => false)
+  -- Strip attenuation blocks (sealed & unsealed)
+  let stripped384 : RawToken := { tok384_S.raw with blocks := #[] }
+  assertTrue "384 stripped sealed token fails"
+    (parseToken suite rootKp.publicKey (encodeRawToken stripped384) |>.isOk |>.not)
+  let strippedUnsealed : RawToken := { tok384_2.raw with blocks := #[] }
+  assertTrue "384 stripped unsealed token fails keyPairMismatch"
+    (match parseToken suite rootKp.publicKey (encodeRawToken strippedUnsealed) with
+     | .error (.crypto .keyPairMismatch) => true | _ => false)
+  -- Transplant 3P block onto a different token lineage
+  let otherTok384 ← expectOk "384 other token"
+    (← createToken suite rootKp.secretKey "right(\"other\", \"read\");") (fmtAuthErr {})
+  assertTrue "384 3P transplant onto different lineage fails"
+    ((← appendThirdPartyBlock suite otherTok384 c384 (some extKp.publicKey)) |>.isOk |>.not)
+  -- Block 0 with external signature fails with `.authorityCannotHaveExternalSignature`
+  let authExt384 : RawToken := {
+    tok384_0.raw with
+    authority := { tok384_0.raw.authority with externalSignature := some c384.externalSignature }
+  }
+  assertTrue "384 block-0 externalSignature fails authorityCannotHaveExternalSignature"
+    (match verifyChain suite rootKp.publicKey authExt384 with
+     | .error .authorityCannotHaveExternalSignature => true | _ => false)
+
 def main (args : List String) : IO UInt32 := do
   let biscuitBin :=
     match args with
@@ -470,5 +622,7 @@ def main (args : List String) : IO UInt32 := do
     IO.println s!"  [PASS] Rust -> Lean ({algName alg}): keypair, generate, attenuate, 3P, seal, revIds, allow/deny, snapshot/policies, tamper/strip/transplant, cross-3P"
   testLibraryE2E
   IO.println "  [PASS] Library E2E (Ed25519 + secp256r1 + secp384r1, Params, FFI, query, RunLimits)"
+  testRegressions
+  IO.println "  [PASS] Regressions (FFI boundaries, v3.3 parser/AST, validation/version gating, stateful Authorizer/snapshots, secp384r1 tamper/strip/transplant)"
   IO.println "ALL INTEROP & E2E TESTS PASSED!"
   return 0

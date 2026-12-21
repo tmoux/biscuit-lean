@@ -6,8 +6,8 @@
 
 | Library | Contents | Dependencies |
 | :--- | :--- | :--- |
-| **`Biscuit`** | Wire codec, payload framing, signature chain, symbol tables, Datalog v3.3 engine, `Authorizer`. | Lean `Init`/`Std`, `Regex` |
-| **`BiscuitProofs`** | Signature-chain reductions, codec round-trip/injectivity, Datalog monotonicity, end-to-end theorem. | `Biscuit`, `VCVio`, `PolyFun`, `Mathlib` |
+| **`Biscuit`** | Wire codec, payload framing, signature chain, symbol tables, Datalog v3.3 engine, `lasp`-compiled parser, `Authorizer`. | Lean `Init`/`Std`, `Regex`, `lasp` |
+| **`BiscuitProofs`** | Signature-chain reductions, codec round-trip/prefix soundness, payload injectivity, Datalog monotonicity & symbol invariance, end-to-end theorem. | `Biscuit`, `VCVio`, `Mathlib` |
 | **`BiscuitExtern`** | Native FFI bindings (`libsodium` Ed25519, `OpenSSL` ECDSA P-256/P-384 & SHA-256). | `Biscuit` |
 
 `Biscuit` and `BiscuitProofs` do not import `BiscuitExtern`.
@@ -15,18 +15,18 @@
 ## Module Dependency Graph
 
 ```text
-BiscuitProofs/EndToEnd.lean                 Tests/Conformance.lean
-  ▲                                           ▲
-  ├── BiscuitProofs/Crypto/ChainSecurity      ├── Biscuit/Authorizer.lean
-  ├── BiscuitProofs/Format/CodecSoundness     │     ├── Biscuit/Crypto/Chain.lean
-  └── BiscuitProofs/Datalog/Monotonicity      │     │     ├── Biscuit/Crypto/Payload.lean
-                                              │     │     └── Biscuit/Crypto/Interface.lean ◄─ BiscuitExtern/*
-                                              │     ├── Biscuit/Format/Protobuf.lean
-                                              │     ├── Biscuit/Format/SymbolTable.lean
-                                              │     └── Biscuit/Datalog/World.lean
-                                              │           ├── Biscuit/Datalog/Ast.lean
-                                              │           ├── Biscuit/Datalog/Expr.lean (Regex)
-                                              │           └── Biscuit/Datalog/Parser.lean
+BiscuitProofs/EndToEnd.lean                       Tests/Conformance.lean & Tests/Interop.lean
+  ▲                                                 ▲
+  ├── BiscuitProofs/Crypto/ChainSecurity            ├── Biscuit/Authorizer.lean
+  │     ├── VerifySpec / PayloadInjectivity         │     ├── Biscuit/Crypto/Chain.lean
+  │     └── SingleBlockSecurity / MultiBlockSecurity│     │     ├── Biscuit/Crypto/Payload.lean
+  ├── BiscuitProofs/Format/CodecSoundness           │     │     └── Biscuit/Crypto/Interface.lean ◄─ BiscuitExtern/*
+  │     ├── WirePrimitives / MessageRoundtrip       │     ├── Biscuit/Format/Protobuf/*
+  │     └── SymbolTableSoundness                    │     ├── Biscuit/Format/SymbolTable.lean
+  └── BiscuitProofs/Datalog/                        │     └── Biscuit/Datalog/World.lean
+        ├── Common / ExprSoundness                  │           ├── Biscuit/Datalog/Ast.lean
+        ├── WorldIsolation / Monotonicity           │           ├── Biscuit/Datalog/Expr.lean (Regex)
+        └── SymbolInvariance                        │           └── Biscuit/Datalog/Parser.lean (lasp)
 ```
 
 ## Cryptography (`Biscuit/Crypto/`)
@@ -46,37 +46,38 @@ In `BiscuitProofs/Crypto/ChainSecurity.lean`, each algorithm instance maps to `V
 - **v1 external signature:**
   `\0EXTERNAL\0 ‖ \0VERSION\0 ‖ le32(1) ‖ \0PAYLOAD\0 ‖ data_{n+1} ‖ \0PREVSIG\0 ‖ sig_n`
 - **v0 block (legacy):**
-  `data_i ‖ (ext_sig_i?) ‖ pk_{i+1} ‖ le32(alg_{i+1})`
+  `data_i ‖ le32(alg_{i+1}) ‖ pk_{i+1}` (with `prev_sig` omitted; legacy third-party blocks require v1)
 - **Sealing:**
   `data_n ‖ le32(alg_{n+1}) ‖ pk_{n+1} ‖ sig_n`
 
 ## Format & Symbol Tables (`Biscuit/Format/`)
 
-- **`Protobuf.lean`**: Proto2 binary encoder/decoder for all messages in `spec/schema.proto`. `SignedBlock.block` is kept as raw `ByteArray` so signatures are verified over the exact wire bytes before Datalog decoding.
+- **`Protobuf/{Wire,Token,Datalog,Block}.lean`**: Proto2 binary encoder/decoder for all messages in `spec/schema.proto`. `SignedBlock.block` is kept as raw `ByteArray` so signatures are verified over the exact wire bytes before Datalog decoding.
 - **`SymbolTable.lean`**: Spec default symbols occupy indices `0..1023`; block-defined symbols start at `1024`. Third-party blocks use isolated local symbol tables.
 
 ## Datalog v3.3 & Authorizer (`Biscuit/Datalog/`, `Biscuit/Authorizer.lean`)
 
 - **`Ast.lean`**: `Term` (`variable`, `integer`, `string`, `date`, `bytes`, `bool`, `set`, `null`, `array`, `map`), `Predicate`, `Fact`, `Rule`, `Check` (`one`/`all`/`reject`), `Policy` (`allow`/`deny`), `Scope` (`authority`/`previous`/`publicKey`), `Origin`, `RunLimits`.
 - **`Expr.lean`**: Stack evaluator for all 5 unary ops, 30 binary ops (checked `Int64` arithmetic, heterogeneous equality, lazy boolean ops, `all`/`any`/`get`/`tryOr`, `regex` via `pandaman64/lean-regex`), and `OpClosure`.
-- **`World.lean`**: Origin-tagged fixed-point rule closure bounded by `RunLimits` (`maxFacts`, `maxIterations`, `maxTimeMs`, `maxSteps`). Derived facts carry `Origin(head) = ⋃ Origin(premises) ∪ {rule_block}`.
+- **`World.lean`**: Origin-tagged fixed-point rule closure bounded by `RunLimits` (`maxFacts`, `maxIterations`, `maxSteps`; `maxTimeMs` is preserved on the wire for `AuthorizerSnapshot` compatibility, while the pure evaluator enforces deterministic fact/iteration/step budgets). Derived facts carry `Origin(head) = ⋃ Origin(premises) ∪ {rule_block}`.
 - **`Authorizer.lean`**: Pipeline:
-  1. Verify signature chain, external signatures, and tail `Proof` (`nextSecret` or `finalSignature`).
-  2. Decode blocks and symbol tables.
+  1. Verify signature chain (including rejecting external signatures on block 0), external signatures, and tail `Proof` (`nextSecret` or `finalSignature`).
+  2. Decode blocks, validate block versions against used v3–v6 features, and validate symbol tables & ASTs.
   3. Run origin-scoped fixed-point closure.
   4. Evaluate all checks (`one`, `all`, `reject`) under their resolved scopes.
   5. Evaluate sequential `allow`/`deny` policies (default deny).
 
 ## Verification Targets (`BiscuitProofs/`)
 
-1. **`Crypto/ChainSecurity.lean`**:
-   - Chain unforgeability: $\text{Adv}_{\text{Forge}}(\mathcal{A}) \le (L+1)\cdot \text{Adv}_{\text{EUF-CMA}}(\mathcal{B}(\mathcal{A}))$.
-   - Attenuation non-stripping (removing block $i \ge 1$ reduces to EUF-CMA under $pk_{i-1}$).
+1. **`Crypto/` (`VerifySpec`, `PayloadInjectivity`, `SingleBlockSecurity`, `MultiBlockSecurity`, `ChainSecurity`)**:
+   - Chain unforgeability (block-payload forgery, sealed truncation, and unsealed `.nextSecret` truncation): $\text{Adv}_{\text{Forge}}(\mathcal{A}) \le (L+1)\cdot \text{Adv}_{\text{EUF-CMA}}(\mathcal{B}(\mathcal{A}))$.
+   - Attenuation non-stripping (removing or replacing block $i \ge 1$ reduces to EUF-CMA under $pk_{i-1}$).
    - Third-party non-transplantability (replaying an `ExternalSignature` onto another lineage reduces to EUF-CMA via `\0PREVSIG\0`).
    - Seal immutability (extending a sealed token reduces to EUF-CMA under $pk_n$).
-2. **`Format/CodecSoundness.lean`**:
-   - Protobuf round-trip (`decode (encode x) = .ok x`), v1 payload domain-separation injectivity, and 3rd-party symbol-table isolation.
-3. **`Datalog/Monotonicity.lean`**:
-   - Expression determinism/termination, fixed-point termination/provenance soundness, fact non-escalation (block $k \ge 1$ cannot derive facts with `Origin ⊆ {0, Authorizer}`), and attenuation monotonicity (`authorize auth (T ++ [B]) = .allow _ → ∃ i, authorize auth T = .allow i`).
+   - v0/v1/external/seal payload domain separation and one-sided `blockPayloadV1` block-data injectivity.
+2. **`Format/` (`WirePrimitives`, `MessageRoundtrip`, `SymbolTableSoundness`, `CodecSoundness`)**:
+   - Proto2 scalar/tag/bytes round-trip, token/wire wrapper message round-trip (`PublicKey`, `ExternalSignature`, `Proof`, `SignedBlock`, `RawToken`, `ThirdPartyBlockContents`, `RunLimits`, `Origin`, `Empty`, `Scope`), `decodeBlock` self-delimitation (`decodeBlock_first_byte_ne_zero`, `decodeBlock_not_append_zero`), and third-party symbol-table isolation.
+3. **`Datalog/` (`Common`, `ExprSoundness`, `WorldIsolation`, `Monotonicity`, `SymbolInvariance`)**:
+   - Expression determinism/termination/step-monotonicity, fixed-point provenance soundness, fact non-escalation (block $k \ge 1$ cannot derive facts with `Origin ⊆ {0, Authorizer}`), multi-block attenuation monotonicity, and `SymbolTable` append-only invariance (`authorizesScoped_symbolTable_eq`).
 4. **`EndToEnd.lean`**:
-   - Composes (1)–(3) over raw serialized bytes accepted by `Authorizer`.
+   - Composes raw-byte `Biscuit.parseToken → Authorizer.addToken → Authorizer.authorize` end-to-end (`biscuit_end_to_end_authorization_unforgeable`), plus raw-byte chain unforgeability, seal immutability, third-party binding, and attenuation non-stripping.

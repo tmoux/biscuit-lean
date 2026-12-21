@@ -1,7 +1,7 @@
 # Implementation Plan
 
 ## Phase 0 — Setup *(Done)*
-- `flake.nix` (Lean 4.36.0 linked to `elan`, `libsodium`, `openssl`), `lean-toolchain`, `lakefile.toml` (`VCVio`, `Regex`), vendored `spec/schema.proto`, and module skeletons.
+- `flake.nix` (Lean 4.36.0 linked to `elan`, `libsodium`, `openssl`), `lean-toolchain`, `lakefile.lean` (`VCVio`, `Regex`, `lasp`), vendored `spec/schema.proto`, and module skeletons.
 
 ## Phase 1 — Wire Codec, Symbol Tables & Crypto FFI
 - **`Biscuit/Crypto/Interface.lean`**: Key/signature format validation (32-byte Ed25519; 33/49-byte compressed SEC1 `02`/`03` P-256/P-384).
