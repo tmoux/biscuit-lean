@@ -41,3 +41,6 @@ lean_lib «BiscuitExtern» where
 
 lean_exe «biscuit_conformance» where
   root := `Tests.Conformance
+
+lean_exe «biscuit_interop» where
+  root := `Tests.Interop
