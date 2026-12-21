@@ -1,0 +1,9 @@
+.lake/
+build/
+*.olean
+*.ilean
+*.c.o
+*.c.o.export
+result
+result-*
+.direnv/
