@@ -559,15 +559,73 @@ theorem evalChecks_attenuation_monotonicity
       subst hflEmpty; subst hflEq
       exact ⟨wTc, hT1, hfwTc, hfwTBc.trans hfwTBmid, StepRel.trans hrelMid hmonoB⟩
 
-/-- Full Datalog authorization pipeline on a world: fixed-point closure, all checks pass,
-    and sequential policies allow with `policyIndex`. -/
-def Authorizes (w : World) (rules : Array ScopedRule) (checks : Array ScopedCheck)
-    (policies : Array Policy) (st : SymbolTable) (extKeys : Array (Option PublicKey))
-    (limits : RunLimits) (ffi : FfiTable) (policyIndex : Nat) : Prop :=
+/-- Full Datalog authorization pipeline on a world with explicit `authorizerScopes`:
+    fixed-point closure, all checks pass, and sequential policies allow with `policyIndex`. -/
+def AuthorizesScoped (w : World) (rules : Array ScopedRule) (checks : Array ScopedCheck)
+    (policies : Array Policy) (st : SymbolTable) (authorizerScopes : Array Scope)
+    (extKeys : Array (Option PublicKey)) (limits : RunLimits) (ffi : FfiTable)
+    (policyIndex : Nat) : Prop :=
   ∃ w1 w2 w3,
     w.runRules rules st extKeys limits ffi = .ok w1 ∧
     w1.evalChecks checks st extKeys limits ffi = .ok (w2, #[]) ∧
-    w2.evalPolicies policies st #[] extKeys limits ffi = .ok (w3, .allow policyIndex)
+    w2.evalPolicies policies st authorizerScopes extKeys limits ffi = .ok (w3, .allow policyIndex)
+
+/-- Full Datalog authorization pipeline with default empty authorizer scopes. -/
+def Authorizes (w : World) (rules : Array ScopedRule) (checks : Array ScopedCheck)
+    (policies : Array Policy) (st : SymbolTable) (extKeys : Array (Option PublicKey))
+    (limits : RunLimits) (ffi : FfiTable) (policyIndex : Nat) : Prop :=
+  AuthorizesScoped w rules checks policies st #[] extKeys limits ffi policyIndex
+
+/-- **Multi-Block Attenuation Monotonicity**:
+    Given an authority-scoped world `wT` and any attenuated world `wTB` preserving the
+    authority-trusted fact slice (`wT.facts.size ≤ wTB.facts.size`, `wT.steps = wTB.steps`,
+    `wT.iterations = wTB.iterations`) together with any attenuation-block rules `rulesB`
+    (`origin = .block k`, `k ≥ 1`) and arbitrary attenuation checks `checksB`,
+    if `wTB` authorizes with `policyIndex`, then `wT` also authorizes with `policyIndex`. -/
+theorem attenuation_monotonicity_multi
+    (wT wTB : World) (rulesT rulesB : Array ScopedRule)
+    (checksT checksB : Array ScopedCheck) (policies : Array Policy)
+    (st : SymbolTable) (authorizerScopes : Array Scope)
+    (extKeys : Array (Option PublicKey))
+    (limits : RunLimits) (ffi : FfiTable) (policyIndex : Nat)
+    (hcap : StepCapOk limits.maxSteps wT.steps)
+    (hslice0 : trustedSlice authorityTrustedOrigins wT.facts =
+      trustedSlice authorityTrustedOrigins wTB.facts)
+    (hsize0 : wT.facts.size ≤ wTB.facts.size)
+    (hsteps0 : wTB.steps = wT.steps)
+    (hiter0 : wTB.iterations = wT.iterations)
+    (hrulesT : ∀ sr ∈ rulesT.toList,
+      (sr.origin = .authorizer ∨ sr.origin = .block 0) ∧
+      IsAuthorityScoped sr.origin sr.rule.scopes sr.blockScopes st.publicKeys extKeys)
+    (hchecksT : ∀ sc ∈ checksT.toList, ∀ q ∈ sc.check.queries.toList,
+      IsAuthorityScoped sc.origin q.scopes sc.blockScopes st.publicKeys extKeys)
+    (hpolicies : ∀ pol ∈ policies.toList, ∀ q ∈ pol.queries.toList,
+      IsAuthorityScoped .authorizer q.scopes authorizerScopes st.publicKeys extKeys)
+    (hrulesB : ∀ sr ∈ rulesB.toList, ∃ k ≥ 1, sr.origin = .block k)
+    (hallowTB : AuthorizesScoped wTB (rulesT ++ rulesB) (checksT ++ checksB)
+      policies st authorizerScopes extKeys limits ffi policyIndex) :
+    AuthorizesScoped wT rulesT checksT policies st authorizerScopes extKeys limits ffi policyIndex := by
+  rcases hallowTB with ⟨wTB1, wTB2, wTB3, hrunTB, hchkTB, hpolTB⟩
+  have hrel0 : StepRel limits.maxSteps wT.steps wTB.steps := by
+    rw [hsteps0]; exact hcap
+  obtain ⟨wT1, hrunT, hslice1, hrel1⟩ := runRules_authority_scope_isolation wT wTB
+    rulesT rulesB st extKeys limits ffi hrulesT hrulesB
+    hslice0 hsize0 hiter0.symm hrel0 wTB1 hrunTB
+  have hchkSlice : ∀ sc ∈ checksT.toList, ∀ q ∈ sc.check.queries.toList,
+      let t := resolveTrustedOrigins sc.origin q.scopes sc.blockScopes st.publicKeys extKeys
+      trustedSlice t wT1.facts = trustedSlice t wTB1.facts := by
+    intro sc hsc q hq; have hauth := hchecksT sc hsc q hq; unfold IsAuthorityScoped at hauth
+    simpa [hauth] using hslice1
+  obtain ⟨wT2, hchkT, hfwT2, hfwTB2, hrel2⟩ := evalChecks_attenuation_monotonicity wT1 wTB1 checksT checksB
+    st extKeys limits ffi hchkSlice hrel1 wTB2 hchkTB
+  have hpolSlice : ∀ pol ∈ policies.toList, ∀ q ∈ pol.queries.toList,
+      let t := resolveTrustedOrigins .authorizer q.scopes authorizerScopes st.publicKeys extKeys
+      trustedSlice t wT2.facts = trustedSlice t wTB2.facts := by
+    intro pol hpol q hq; have hauth := hpolicies pol hpol q hq; unfold IsAuthorityScoped at hauth
+    simpa [hauth, hfwT2, hfwTB2] using hslice1
+  obtain ⟨wT3, hpolT, _⟩ := evalPolicies_scope_isolation wT2 wTB2 policies st authorizerScopes extKeys limits ffi
+    hpolSlice hrel2 wTB3 (.allow policyIndex) hpolTB
+  exact ⟨wT1, wT2, wT3, hrunT, hchkT, hpolT⟩
 
 /-- **Theorem 5 (Attenuation Monotonicity)**:
     For any authority-scoped token + authorizer `(wT, rulesT, checksT, policies)` and any
@@ -593,27 +651,10 @@ theorem attenuation_monotonicity
     (hallowTB : Authorizes (wT.addFacts (.block k) factsB) (rulesT ++ rulesB) (checksT ++ checksB)
       policies st extKeys limits ffi policyIndex) :
     Authorizes wT rulesT checksT policies st extKeys limits ffi policyIndex := by
-  rcases hallowTB with ⟨wTB1, wTB2, wTB3, hrunTB, hchkTB, hpolTB⟩
   obtain ⟨hslice0, hsize0, hsteps0, hiter0⟩ := trustedSlice_addFacts_attenuation wT k hk factsB
-  have hrel0 : StepRel limits.maxSteps wT.steps (wT.addFacts (.block k) factsB).steps := by
-    rw [hsteps0]; exact hcap
-  obtain ⟨wT1, hrunT, hslice1, hrel1⟩ := runRules_authority_scope_isolation wT (wT.addFacts (.block k) factsB)
-    rulesT rulesB st extKeys limits ffi hrulesT (fun sr hsr => ⟨k, hk, hrulesB sr hsr⟩)
-    hslice0.symm hsize0 hiter0.symm hrel0 wTB1 hrunTB
-  have hchkSlice : ∀ sc ∈ checksT.toList, ∀ q ∈ sc.check.queries.toList,
-      let t := resolveTrustedOrigins sc.origin q.scopes sc.blockScopes st.publicKeys extKeys
-      trustedSlice t wT1.facts = trustedSlice t wTB1.facts := by
-    intro sc hsc q hq; have hauth := hchecksT sc hsc q hq; unfold IsAuthorityScoped at hauth
-    simpa [hauth] using hslice1
-  obtain ⟨wT2, hchkT, hfwT2, hfwTB2, hrel2⟩ := evalChecks_attenuation_monotonicity wT1 wTB1 checksT checksB
-    st extKeys limits ffi hchkSlice hrel1 wTB2 hchkTB
-  have hpolSlice : ∀ pol ∈ policies.toList, ∀ q ∈ pol.queries.toList,
-      let t := resolveTrustedOrigins .authorizer q.scopes #[] st.publicKeys extKeys
-      trustedSlice t wT2.facts = trustedSlice t wTB2.facts := by
-    intro pol hpol q hq; have hauth := hpolicies pol hpol q hq; unfold IsAuthorityScoped at hauth
-    simpa [hauth, hfwT2, hfwTB2] using hslice1
-  obtain ⟨wT3, hpolT, _⟩ := evalPolicies_scope_isolation wT2 wTB2 policies st #[] extKeys limits ffi
-    hpolSlice hrel2 wTB3 (.allow policyIndex) hpolTB
-  exact ⟨wT1, wT2, wT3, hrunT, hchkT, hpolT⟩
+  exact attenuation_monotonicity_multi wT (wT.addFacts (.block k) factsB) rulesT rulesB
+    checksT checksB policies st #[] extKeys limits ffi policyIndex
+    hcap hslice0.symm hsize0 hsteps0 hiter0 hrulesT hchecksT hpolicies
+    (fun sr hsr => ⟨k, hk, hrulesB sr hsr⟩) hallowTB
 
 end BiscuitProofs.Datalog

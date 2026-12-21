@@ -21,61 +21,63 @@ private theorem tagBlock_toList :
 private theorem tagExternal_toList :
     tagExternal.data.toList = [0, 0x45, 0x58, 0x54, 0x45, 0x52, 0x4E, 0x41, 0x4C, 0] := by decide
 
+private theorem unique_zero_delim_split_le {mid x₁ y₁ x₂ y₂ : List UInt8}
+    (hmid : ∀ c ∈ mid, c ≠ 0)
+    (hx₂ : NoSublist (0 :: mid) x₂)
+    (h : x₁ ++ (0 :: mid ++ [0]) ++ y₁ = x₂ ++ (0 :: mid ++ [0]) ++ y₂)
+    (hlen : x₁.length ≤ x₂.length) :
+    x₁ = x₂ := by
+  by_cases heq_x : x₁ = x₂
+  · exact heq_x
+  · exfalso
+    have htake := congrArg (List.take x₁.length) (by simpa [List.append_assoc] using h)
+    rw [List.take_left, List.take_append_of_le_length hlen] at htake
+    have hr : x₁ ++ x₂.drop x₁.length = x₂ := by
+      calc x₁ ++ x₂.drop x₁.length
+        _ = x₂.take x₁.length ++ x₂.drop x₁.length := congrArg (· ++ _) htake
+        _ = x₂ := List.take_append_drop _ _
+    let r := x₂.drop x₁.length
+    have hrem : (0 :: mid ++ [0]) ++ y₁ = r ++ (0 :: mid ++ [0]) ++ y₂ := by
+      rw [← hr] at h
+      simpa [r, List.append_assoc] using h
+    by_cases hrcmp : (0 :: mid).length ≤ r.length
+    · have htake' := congrArg (List.take (0 :: mid).length) hrem
+      have hl : ((0 :: mid ++ [0]) ++ y₁).take (0 :: mid).length = 0 :: mid := by
+        have : (0 :: mid ++ [0]) ++ y₁ = (0 :: mid) ++ ([0] ++ y₁) := by simp [List.append_assoc]
+        rw [this, List.take_left]
+      rw [hl, List.append_assoc, List.take_append_of_le_length hrcmp] at htake'
+      exact hx₂ x₁ (r.drop (0 :: mid).length) (by
+        calc x₁ ++ (0 :: mid) ++ r.drop (0 :: mid).length
+          _ = x₁ ++ ((0 :: mid) ++ r.drop (0 :: mid).length) := List.append_assoc _ _ _
+          _ = x₁ ++ (r.take (0 :: mid).length ++ r.drop (0 :: mid).length) :=
+                congrArg (fun l => x₁ ++ (l ++ r.drop (0 :: mid).length)) htake'
+          _ = x₁ ++ r := by rw [List.take_append_drop]
+          _ = x₂ := hr)
+    · cases hr_eq : r with
+      | nil =>
+          have hr' : x₁ ++ r = x₂ := hr
+          exact heq_x (by simpa [hr_eq] using hr')
+      | cons r₀ rs =>
+        have hidx : rs.length < mid.length := by simp [hr_eq] at hrcmp; omega
+        have hget := congrArg (·[(r₀ :: rs).length]?) (hr_eq ▸ hrem)
+        have hget_r : ((r₀ :: rs) ++ (0 :: mid ++ [0]) ++ y₂)[(r₀ :: rs).length]? = some 0 := by
+          rw [List.append_assoc, List.getElem?_append_right (Nat.le_refl _)]; simp
+        have hget_l : ((0 :: mid ++ [0]) ++ y₁)[(r₀ :: rs).length]? = some mid[rs.length] := by
+          rw [show (0 :: mid ++ [0]) ++ y₁ = (0 :: mid) ++ ([0] ++ y₁) by simp [List.append_assoc],
+            List.getElem?_append_left (by simp; omega)]
+          simp [List.getElem?_eq_getElem hidx]
+        rw [hget_l, hget_r] at hget
+        exact hmid _ (List.getElem_mem hidx) (Option.some.inj hget)
+
 private theorem unique_zero_delim_split {mid a₁ b₁ a₂ b₂ : List UInt8}
     (hmid : ∀ c ∈ mid, c ≠ 0)
     (h₁ : NoSublist (0 :: mid) a₁) (h₂ : NoSublist (0 :: mid) a₂)
     (heq : a₁ ++ (0 :: mid ++ [0]) ++ b₁ = a₂ ++ (0 :: mid ++ [0]) ++ b₂) :
     a₁ = a₂ ∧ b₁ = b₂ := by
-  have hle : ∀ {x₁ y₁ x₂ y₂ : List UInt8},
-      NoSublist (0 :: mid) x₂ →
-      x₁ ++ (0 :: mid ++ [0]) ++ y₁ = x₂ ++ (0 :: mid ++ [0]) ++ y₂ →
-      x₁.length ≤ x₂.length → x₁ = x₂ := by
-    intro x₁ y₁ x₂ y₂ hx₂ h hlen
-    by_cases heq_x : x₁ = x₂
-    · exact heq_x
-    · exfalso
-      have htake := congrArg (List.take x₁.length) (by simpa [List.append_assoc] using h)
-      rw [List.take_left, List.take_append_of_le_length hlen] at htake
-      have hr : x₁ ++ x₂.drop x₁.length = x₂ := by
-        calc x₁ ++ x₂.drop x₁.length
-          _ = x₂.take x₁.length ++ x₂.drop x₁.length := congrArg (· ++ _) htake
-          _ = x₂ := List.take_append_drop _ _
-      let r := x₂.drop x₁.length
-      have hrem : (0 :: mid ++ [0]) ++ y₁ = r ++ (0 :: mid ++ [0]) ++ y₂ := by
-        rw [← hr] at h
-        simpa [r, List.append_assoc] using h
-      by_cases hrcmp : (0 :: mid).length ≤ r.length
-      · have htake' := congrArg (List.take (0 :: mid).length) hrem
-        have hl : ((0 :: mid ++ [0]) ++ y₁).take (0 :: mid).length = 0 :: mid := by
-          have : (0 :: mid ++ [0]) ++ y₁ = (0 :: mid) ++ ([0] ++ y₁) := by simp [List.append_assoc]
-          rw [this, List.take_left]
-        rw [hl, List.append_assoc, List.take_append_of_le_length hrcmp] at htake'
-        exact hx₂ x₁ (r.drop (0 :: mid).length) (by
-          calc x₁ ++ (0 :: mid) ++ r.drop (0 :: mid).length
-            _ = x₁ ++ ((0 :: mid) ++ r.drop (0 :: mid).length) := List.append_assoc _ _ _
-            _ = x₁ ++ (r.take (0 :: mid).length ++ r.drop (0 :: mid).length) :=
-                  congrArg (fun l => x₁ ++ (l ++ r.drop (0 :: mid).length)) htake'
-            _ = x₁ ++ r := by rw [List.take_append_drop]
-            _ = x₂ := hr)
-      · cases hr_eq : r with
-        | nil =>
-            have hr' : x₁ ++ r = x₂ := hr
-            exact heq_x (by simpa [hr_eq] using hr')
-        | cons r₀ rs =>
-          have hidx : rs.length < mid.length := by simp [hr_eq] at hrcmp; omega
-          have hget := congrArg (·[(r₀ :: rs).length]?) (hr_eq ▸ hrem)
-          have hget_r : ((r₀ :: rs) ++ (0 :: mid ++ [0]) ++ y₂)[(r₀ :: rs).length]? = some 0 := by
-            rw [List.append_assoc, List.getElem?_append_right (Nat.le_refl _)]; simp
-          have hget_l : ((0 :: mid ++ [0]) ++ y₁)[(r₀ :: rs).length]? = some mid[rs.length] := by
-            rw [show (0 :: mid ++ [0]) ++ y₁ = (0 :: mid) ++ ([0] ++ y₁) by simp [List.append_assoc],
-              List.getElem?_append_left (by simp; omega)]
-            simp [List.getElem?_eq_getElem hidx]
-          rw [hget_l, hget_r] at hget
-          exact hmid _ (List.getElem_mem hidx) (Option.some.inj hget)
   have ha : a₁ = a₂ := by
     by_cases hlen : a₁.length ≤ a₂.length
-    · exact hle h₂ heq hlen
-    · exact (hle h₁ heq.symm (Nat.le_of_not_ge hlen)).symm
+    · exact unique_zero_delim_split_le hmid h₂ heq hlen
+    · exact (unique_zero_delim_split_le hmid h₁ heq.symm (Nat.le_of_not_ge hlen)).symm
   subst ha
   exact ⟨rfl, List.append_cancel_left heq⟩
 
@@ -101,17 +103,16 @@ theorem blockPayloadV1_ne_externalPayloadV1 (d₁ d₂ : ByteArray) (pk : Public
   rw [hb, he] at h1
   contradiction
 
-private theorem sealPayload_ne_zero_tag {d : ByteArray} {pk : PublicKey} {sig target : ByteArray}
+private theorem data_alg_tail_ne_zero_tag {d : ByteArray} {pk : PublicKey} {tail target : ByteArray}
     {b1 : UInt8} (hb1 : b1 ≠ 0)
     (ht0 : target.data.toList[0]? = some 0) (ht1 : target.data.toList[1]? = some b1)
     (hproto : d.size = 0 ∨ d.get! 0 ≠ 0) :
-    sealPayload d pk sig ≠ target := by
+    d ++ pk.algorithm.toLeBytes ++ tail ≠ target := by
   intro h
   cases hproto with
   | inl hempty =>
       have hd : d.data.toList = [] := List.eq_nil_of_length_eq_zero hempty
-      have hs1 : (sealPayload d pk sig).data.toList[1]? = some 0 := by
-        unfold sealPayload
+      have hs1 : (d ++ pk.algorithm.toLeBytes ++ tail).data.toList[1]? = some 0 := by
         cases pk.algorithm <;> simp [Algorithm.toLeBytes, Algorithm.toUInt32, hd]
       have h1 := congrArg (fun b => b.data.toList[1]?) h
       rw [hs1, ht1] at h1
@@ -125,8 +126,7 @@ private theorem sealPayload_ne_zero_tag {d : ByteArray} {pk : PublicKey} {sig ta
         · omega
       have hget0 : d.data.toList[0]'hpos = d.get! 0 :=
         (getElem!_pos d.data 0 hpos).symm
-      have hs0 : (sealPayload d pk sig).data.toList[0]? = some (d.get! 0) := by
-        unfold sealPayload
+      have hs0 : (d ++ pk.algorithm.toLeBytes ++ tail).data.toList[0]? = some (d.get! 0) := by
         simp [List.getElem?_append_left hpos, List.getElem?_eq_getElem hpos, hget0]
       have h0 := congrArg (fun b => b.data.toList[0]?) h
       rw [hs0, ht0] at h0
@@ -138,7 +138,10 @@ theorem sealPayload_ne_blockPayloadV1 (d₁ d₂ : ByteArray) (pk₁ pk₂ : Pub
     (sig : Signature) (ps es : Option Signature)
     (hproto : d₁.size = 0 ∨ d₁.get! 0 ≠ 0) :
     sealPayload d₁ pk₁ sig ≠ blockPayloadV1 d₂ pk₂ ps es := by
-  refine sealPayload_ne_zero_tag (b1 := 0x42) (by decide) ?_ ?_ hproto
+  have heq : sealPayload d₁ pk₁ sig = d₁ ++ pk₁.algorithm.toLeBytes ++ (pk₁.bytes ++ sig) := by
+    unfold sealPayload; exact byteArray_ext_toList (by simp)
+  rw [heq]
+  refine data_alg_tail_ne_zero_tag (b1 := 0x42) (by decide) ?_ ?_ hproto
   · unfold blockPayloadV1; cases ps <;> cases es <;> simp [tagBlock_toList]
   · unfold blockPayloadV1; cases ps <;> cases es <;> simp [tagBlock_toList]
 
@@ -146,9 +149,23 @@ theorem sealPayload_ne_blockPayloadV1 (d₁ d₂ : ByteArray) (pk₁ pk₂ : Pub
 theorem sealPayload_ne_externalPayloadV1 (d₁ d₂ : ByteArray) (pk₁ : PublicKey)
     (sig ps : Signature) (hproto : d₁.size = 0 ∨ d₁.get! 0 ≠ 0) :
     sealPayload d₁ pk₁ sig ≠ externalPayloadV1 d₂ ps := by
-  refine sealPayload_ne_zero_tag (b1 := 0x45) (by decide) ?_ ?_ hproto
+  have heq : sealPayload d₁ pk₁ sig = d₁ ++ pk₁.algorithm.toLeBytes ++ (pk₁.bytes ++ sig) := by
+    unfold sealPayload; exact byteArray_ext_toList (by simp)
+  rw [heq]
+  refine data_alg_tail_ne_zero_tag (b1 := 0x45) (by decide) ?_ ?_ hproto
   · unfold externalPayloadV1; simp [tagExternal_toList]
   · unfold externalPayloadV1; simp [tagExternal_toList]
+
+/-- Any valid Protobuf block produces a v0 block payload (without external signature) disjoint
+    from all v1 block payloads. -/
+theorem blockPayloadV0_ne_blockPayloadV1 (d₁ d₂ : ByteArray) (pk₁ pk₂ : PublicKey)
+    (ps es : Option Signature)
+    (hproto : d₁.size = 0 ∨ d₁.get! 0 ≠ 0) :
+    blockPayloadV0 d₁ pk₁ none ≠ blockPayloadV1 d₂ pk₂ ps es := by
+  unfold blockPayloadV0
+  refine data_alg_tail_ne_zero_tag (b1 := 0x42) (by decide) ?_ ?_ hproto
+  · unfold blockPayloadV1; cases ps <;> cases es <;> simp [tagBlock_toList]
+  · unfold blockPayloadV1; cases ps <;> cases es <;> simp [tagBlock_toList]
 
 /-- ASCII tag prefix `\0NAME` (used for boundary-safe delimiter-freeness). -/
 def tagPrefixList (name : String) : List UInt8 :=
@@ -257,6 +274,51 @@ private theorem tailOf_injective {ps₁ ps₂ es₁ es₂ : Option Signature}
             simpa [optTag, List.append_assoc, htagE] using htail
           obtain ⟨hs, he⟩ := unique_zero_delim_split hmidE (hps₁ s₁ rfl) (hps₂ s₂ rfl) hsplit
           exact ⟨congrArg some (byteArray_ext_toList hs), congrArg some (byteArray_ext_toList he)⟩
+
+/-- One-sided block-data injectivity of `blockPayloadV1`: requires delimiter-freeness only on `d₂`
+    and that `d₁` does not extend `d₂` by a leading `0` byte (e.g. both are valid Protobuf `Block`s). -/
+theorem blockPayloadV1_injective_blockData {d₁ d₂ : ByteArray} {pk₁ pk₂ : PublicKey}
+    {ps₁ ps₂ es₁ es₂ : Option Signature}
+    (hd₂ : NoSublist (tagPrefixList "ALGORITHM") d₂.data.toList)
+    (hnoZeroExt : ∀ rest, d₁.data.toList ≠ d₂.data.toList ++ 0 :: rest)
+    (h : blockPayloadV1 d₁ pk₁ ps₁ es₁ = blockPayloadV1 d₂ pk₂ ps₂ es₂) :
+    d₁ = d₂ := by
+  have hdecomp : ∀ d pk ps es, (blockPayloadV1 d pk ps es).data.toList =
+      tagBlock.data.toList ++ tagVersion.data.toList ++ (u32ToLeBytes 1).data.toList ++
+      tagPayload.data.toList ++ d.data.toList ++ tagAlgorithm.data.toList ++
+      pk.algorithm.toLeBytes.data.toList ++ tagNextKey.data.toList ++
+      pk.bytes.data.toList ++ tailOf ps es := by
+    intro d pk ps es
+    unfold blockPayloadV1
+    cases ps <;> cases es <;> simp [tailOf, optTag, List.append_assoc]
+  have hl := congrArg (fun b => b.data.toList) h
+  rw [hdecomp, hdecomp] at hl
+  simp only [List.append_assoc, List.append_cancel_left_eq] at hl
+  have htagA : tagAlgorithm.data.toList = 0 :: "ALGORITHM".toUTF8.data.toList ++ [0] := by decide
+  have hmidA : ∀ c ∈ "ALGORITHM".toUTF8.data.toList, c ≠ 0 := by decide
+  have hsplit :
+      d₁.data.toList ++ (0 :: "ALGORITHM".toUTF8.data.toList ++ [0]) ++
+        (pk₁.algorithm.toLeBytes.data.toList ++ tagNextKey.data.toList ++ pk₁.bytes.data.toList ++ tailOf ps₁ es₁) =
+      d₂.data.toList ++ (0 :: "ALGORITHM".toUTF8.data.toList ++ [0]) ++
+        (pk₂.algorithm.toLeBytes.data.toList ++ tagNextKey.data.toList ++ pk₂.bytes.data.toList ++ tailOf ps₂ es₂) := by
+    simpa [List.append_assoc, htagA] using hl
+  by_cases hlen : d₁.data.toList.length ≤ d₂.data.toList.length
+  · exact byteArray_ext_toList (unique_zero_delim_split_le hmidA hd₂ hsplit hlen)
+  · exfalso
+    have hgt : d₂.data.toList.length + 1 ≤ d₁.data.toList.length := by omega
+    have htake := congrArg (List.take (d₂.data.toList.length + 1))
+      (by simpa [List.append_assoc] using hsplit)
+    rw [List.take_append_of_le_length hgt, List.take_append] at htake
+    simp only [List.take_of_length_le (Nat.le_succ _), Nat.add_sub_cancel_left,
+      List.take_succ_cons, List.take_zero] at htake
+    exact hnoZeroExt (d₁.data.toList.drop (d₂.data.toList.length + 1)) (by
+      calc d₁.data.toList
+        _ = d₁.data.toList.take (d₂.data.toList.length + 1) ++
+              d₁.data.toList.drop (d₂.data.toList.length + 1) := (List.take_append_drop _ _).symm
+        _ = (d₂.data.toList ++ [0]) ++ d₁.data.toList.drop (d₂.data.toList.length + 1) := by
+              rw [htake]
+        _ = d₂.data.toList ++ 0 :: d₁.data.toList.drop (d₂.data.toList.length + 1) := by
+              simp [List.append_assoc])
 
 /-- Full injectivity and 3-way disjointness (authority vs attenuation vs external-sig) of
     `blockPayloadV1` for valid-length public keys and delimiter-free block data / prev-sigs. -/

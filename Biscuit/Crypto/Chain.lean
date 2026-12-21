@@ -169,6 +169,8 @@ def verifyChain {m : Type → Type} [Monad m] (suite : SignatureSuite m)
     Except CryptoError Unit := do
   if !allowSealed && tok.isSealed then
     throw (.backendError "sealed tokens are not allowed")
+  if tok.authority.externalSignature.isSome then
+    throw (.invalidExternalSignature 0)
   let authPayload ← Payload.blockPayload tok.authority.version
       tok.authority.block tok.authority.nextKey none
       (tok.authority.externalSignature.map (·.signature))

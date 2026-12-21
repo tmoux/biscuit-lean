@@ -172,20 +172,20 @@ def Value.typeName : Value → Except EvalError String
   | .map _       => .ok "map"
   | .closure _ _ => .error (.typeMismatch "typeOf")
 
-private def lookupBinding (bindings : ValueBindings) (id : UInt32) : Option Value :=
+def lookupBinding (bindings : ValueBindings) (id : UInt32) : Option Value :=
   match bindings.find? (fun p => p.1 == id) with
   | some (_, v) => some v
   | none => none
 
-private def hasBinding (bindings : ValueBindings) (id : UInt32) : Bool :=
+def hasBinding (bindings : ValueBindings) (id : UInt32) : Bool :=
   bindings.any (fun p => p.1 == id)
 
-private def resolveString (st : Format.SymbolTable) (sym : UInt64) : Except EvalError String :=
+def resolveString (st : Format.SymbolTable) (sym : UInt64) : Except EvalError String :=
   match st.resolve? sym with
   | some s => .ok s
   | none   => .error (.unknownSymbol sym)
 
-private def resolveMapKey (st : Format.SymbolTable) : MapKey → Except EvalError ValueMapKey
+def resolveMapKey (st : Format.SymbolTable) : MapKey → Except EvalError ValueMapKey
   | .integer v => .ok (.integer v)
   | .string sym => do
       let s ← resolveString st sym
@@ -522,15 +522,11 @@ def bindClosureParams (bindings : ValueBindings) (params : Array UInt32)
     (args : Array Value) : Except EvalError ValueBindings := do
   if params.size != args.size then
     throw (.typeMismatch "closureArity")
-  let mut acc := bindings
-  for h : i in [0:params.size] do
-    let p := params[i]
+  (params.toList.zip args.toList).foldlM (init := bindings) fun acc (p, v) =>
     if hasBinding acc p then
       throw (.shadowedVariable p)
-    match args[i]? with
-    | some v => acc := acc.push (p, v)
-    | none   => throw (.typeMismatch "closureArity")
-  return acc
+    else
+      pure (acc.push (p, v))
 
 def quantifierItems (isAll : Bool) : Value → EvalM (List Value)
   | .set elems   => pure elems.toList

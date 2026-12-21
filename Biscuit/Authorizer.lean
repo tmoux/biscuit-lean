@@ -87,9 +87,9 @@ structure Authorizer where
 
 /-! ### Symbol Validation & Remapping Between SymbolTables -/
 
-private abbrev RemapM := StateT SymbolTable (Except SymbolError)
+abbrev RemapM := StateT SymbolTable (Except SymbolError)
 
-private def remapSym (src : SymbolTable) (idx : UInt64) : RemapM UInt64 := do
+def remapSym (src : SymbolTable) (idx : UInt64) : RemapM UInt64 := do
   let s ← match src.resolve idx with
     | .ok s    => pure s
     | .error e => throw e
@@ -98,7 +98,7 @@ private def remapSym (src : SymbolTable) (idx : UInt64) : RemapM UInt64 := do
   set dst'
   pure newIdx
 
-private def remapVar (src : SymbolTable) (id : UInt32) : RemapM UInt32 := do
+def remapVar (src : SymbolTable) (id : UInt32) : RemapM UInt32 := do
   match src.resolve? id.toUInt64 with
   | none =>
       if id.toNat < defaultSymbolOffset then pure id
@@ -109,7 +109,7 @@ private def remapVar (src : SymbolTable) (id : UInt32) : RemapM UInt32 := do
       set dst'
       pure newIdx.toUInt32
 
-private def remapPublicKeyIdx (src : SymbolTable) (pkIdx : Int64) : RemapM Int64 := do
+def remapPublicKeyIdx (src : SymbolTable) (pkIdx : Int64) : RemapM Int64 := do
   if pkIdx.toInt < 0 then
     throw (.unknownPublicKey 0)
   let pk ← match src.resolvePublicKey pkIdx.toInt.toNat with
@@ -120,17 +120,17 @@ private def remapPublicKeyIdx (src : SymbolTable) (pkIdx : Int64) : RemapM Int64
   set dst'
   pure (Int64.ofNat newIdx)
 
-private def remapScope (src : SymbolTable) : Scope → RemapM Scope
+def remapScope (src : SymbolTable) : Scope → RemapM Scope
   | .authority      => pure .authority
   | .previous       => pure .previous
   | .publicKey idx  => .publicKey <$> remapPublicKeyIdx src idx
 
-private def remapMapKey (src : SymbolTable) : MapKey → RemapM MapKey
+def remapMapKey (src : SymbolTable) : MapKey → RemapM MapKey
   | .integer v  => pure (.integer v)
   | .string sym => .string <$> remapSym src sym
 
 mutual
-  private def remapTerm (src : SymbolTable) : Term → RemapM Term
+  def remapTerm (src : SymbolTable) : Term → RemapM Term
     | .variable id     => .variable <$> remapVar src id
     | .integer v       => pure (.integer v)
     | .string sym      => .string <$> remapSym src sym
@@ -143,7 +143,7 @@ mutual
     | .map (.mk xs)    => (.map ∘ List.toArray) <$> remapMapEntries src xs
   termination_by t => sizeOf t
 
-  private def remapTermList (src : SymbolTable) : List Term → RemapM (List Term)
+  def remapTermList (src : SymbolTable) : List Term → RemapM (List Term)
     | [] => pure []
     | x :: xs => do
         let x' ← remapTerm src x
@@ -151,7 +151,7 @@ mutual
         pure (x' :: xs')
   termination_by l => sizeOf l
 
-  private def remapMapEntries (src : SymbolTable) : List (MapKey × Term) → RemapM (List (MapKey × Term))
+  def remapMapEntries (src : SymbolTable) : List (MapKey × Term) → RemapM (List (MapKey × Term))
     | [] => pure []
     | (k, v) :: xs => do
         let k' ← remapMapKey src k
@@ -161,25 +161,25 @@ mutual
   termination_by l => sizeOf l
 end
 
-private def remapPredicate (src : SymbolTable) (p : Predicate) : RemapM Predicate := do
+def remapPredicate (src : SymbolTable) (p : Predicate) : RemapM Predicate := do
   let name' ← remapSym src p.name
   let terms' ← remapTermList src p.terms.toList
   pure { name := name', terms := terms'.toArray }
 
-private def remapFact (src : SymbolTable) (f : Fact) : RemapM Fact := do
+def remapFact (src : SymbolTable) (f : Fact) : RemapM Fact := do
   let pred' ← remapPredicate src f.predicate
   pure { predicate := pred' }
 
-private def remapOpUnary (src : SymbolTable) : OpUnary → RemapM OpUnary
+def remapOpUnary (src : SymbolTable) : OpUnary → RemapM OpUnary
   | .ffi name => .ffi <$> remapSym src name
   | u         => pure u
 
-private def remapOpBinary (src : SymbolTable) : OpBinary → RemapM OpBinary
+def remapOpBinary (src : SymbolTable) : OpBinary → RemapM OpBinary
   | .ffi name => .ffi <$> remapSym src name
   | b         => pure b
 
 mutual
-  private def remapOp (src : SymbolTable) : Op → RemapM Op
+  def remapOp (src : SymbolTable) : Op → RemapM Op
     | .value t             => .value <$> remapTerm src t
     | .unary u             => .unary <$> remapOpUnary src u
     | .binary b            => .binary <$> remapOpBinary src b
@@ -189,7 +189,7 @@ mutual
         pure (.closure ps' os'.toArray)
   termination_by op => sizeOf op
 
-  private def remapOpList (src : SymbolTable) : List Op → RemapM (List Op)
+  def remapOpList (src : SymbolTable) : List Op → RemapM (List Op)
     | [] => pure []
     | op :: rest => do
         let op' ← remapOp src op
@@ -198,26 +198,26 @@ mutual
   termination_by l => sizeOf l
 end
 
-private def remapExpression (src : SymbolTable) (e : Expression) : RemapM Expression := do
+def remapExpression (src : SymbolTable) (e : Expression) : RemapM Expression := do
   let ops' ← remapOpList src e.ops.toList
   pure { ops := ops'.toArray }
 
-private def remapRule (src : SymbolTable) (r : Rule) : RemapM Rule := do
+def remapRule (src : SymbolTable) (r : Rule) : RemapM Rule := do
   let head' ← remapPredicate src r.head
   let body' ← r.body.mapM (remapPredicate src)
   let exprs' ← r.expressions.mapM (remapExpression src)
   let scopes' ← r.scopes.mapM (remapScope src)
   pure { head := head', body := body', expressions := exprs', scopes := scopes' }
 
-private def remapCheck (src : SymbolTable) (c : Check) : RemapM Check := do
+def remapCheck (src : SymbolTable) (c : Check) : RemapM Check := do
   let qs' ← c.queries.mapM (remapRule src)
   pure { c with queries := qs' }
 
-private def remapPolicy (src : SymbolTable) (p : Policy) : RemapM Policy := do
+def remapPolicy (src : SymbolTable) (p : Policy) : RemapM Policy := do
   let qs' ← p.queries.mapM (remapRule src)
   pure { p with queries := qs' }
 
-private def remapBlock (src : SymbolTable) (blk : Protobuf.Block)
+def remapBlock (src : SymbolTable) (blk : Protobuf.Block)
     (extKey : Option PublicKey) : RemapM LoadedBlock := do
   let facts' ← blk.facts.mapM (remapFact src)
   let rules' ← blk.rules.mapM (remapRule src)
@@ -234,12 +234,12 @@ private def remapBlock (src : SymbolTable) (blk : Protobuf.Block)
   }
 
 /-- Validate that every symbol and public-key index in `blk` resolves in `blockSt`. -/
-private def validateBlockSymbols (blockSt : SymbolTable) (blk : Protobuf.Block) :
+def validateBlockSymbols (blockSt : SymbolTable) (blk : Protobuf.Block) :
     Except SymbolError Unit := do
   let _ ← (remapBlock blockSt blk none).run blockSt
   pure ()
 
-private def validateBlockVersion (blockIdx : Nat) (isThirdParty : Bool) (blk : Protobuf.Block) :
+def validateBlockVersion (blockIdx : Nat) (isThirdParty : Bool) (blk : Protobuf.Block) :
     Except AuthError Unit := do
   let ver := blk.version.getD 0
   if ver < minBlockVersion || ver > maxBlockVersion then
@@ -247,7 +247,7 @@ private def validateBlockVersion (blockIdx : Nat) (isThirdParty : Bool) (blk : P
   if isThirdParty && ver < minThirdPartyBlockVersion then
     throw (.unsupportedBlockVersion blockIdx ver)
 
-private def validateBlockAst (blockIdx : Nat) (blk : Protobuf.Block) : Except AuthError Unit := do
+def validateBlockAst (blockIdx : Nat) (blk : Protobuf.Block) : Except AuthError Unit := do
   for h : j in [0 : blk.facts.size] do
     if let .error e := blk.facts[j].validate then
       throw (.invalidBlockFact blockIdx j e)
@@ -277,6 +277,24 @@ def isSealed (tok : Token) : Bool :=
 
 end Token
 
+def parseSignedBlocksLoop (decodeLimits : DecodeLimits) (i : Nat)
+    (sbs : List SignedBlock) (tokenSt : SymbolTable) (acc : Array Protobuf.Block) :
+    Except AuthError (SymbolTable × Array Protobuf.Block) :=
+  match sbs with
+  | [] => pure (tokenSt, acc)
+  | sb :: rest => do
+      let blk ← match decodeBlock sb.block decodeLimits with
+        | .ok b    => pure b
+        | .error e => throw (.decode e)
+      let is3p := sb.externalSignature.isSome
+      validateBlockVersion i is3p blk
+      let (nextTokenSt, blockSt) ← match tokenSt.forBlock is3p blk.symbols blk.publicKeys with
+        | .ok pair => pure pair
+        | .error e => throw (.symbol e)
+      if let .error e := validateBlockSymbols blockSt blk then
+        throw (.symbol e)
+      parseSignedBlocksLoop decodeLimits (i + 1) rest nextTokenSt (acc.push blk)
+
 /-- Decode and cryptographically verify a serialized Biscuit token, validating all block
     versions and symbol/public-key references (preventing forward references). -/
 def parseToken {m : Type → Type} [Monad m] (suite : SignatureSuite m)
@@ -288,23 +306,9 @@ def parseToken {m : Type → Type} [Monad m] (suite : SignatureSuite m)
     | .error e => throw (.decode e)
   if let .error e := verifyChain suite rootPk raw allowSealed then
     throw (.crypto e)
-  let allSigned := #[raw.authority] ++ raw.blocks
-  let mut tokenSt := SymbolTable.empty
-  let mut decodedBlocks : Array Protobuf.Block := Array.mkEmpty allSigned.size
-  for h : i in [0 : allSigned.size] do
-    let sb := allSigned[i]
-    let blk ← match decodeBlock sb.block decodeLimits with
-      | .ok b    => pure b
-      | .error e => throw (.decode e)
-    let is3p := sb.externalSignature.isSome
-    validateBlockVersion i is3p blk
-    let (nextTokenSt, blockSt) ← match tokenSt.forBlock is3p blk.symbols blk.publicKeys with
-      | .ok pair => pure pair
-      | .error e => throw (.symbol e)
-    if let .error e := validateBlockSymbols blockSt blk then
-      throw (.symbol e)
-    tokenSt := nextTokenSt
-    decodedBlocks := decodedBlocks.push blk
+  let (tokenSt, decodedBlocks) ←
+    parseSignedBlocksLoop decodeLimits 0 (raw.authority :: raw.blocks.toList)
+      SymbolTable.empty (Array.mkEmpty (1 + raw.blocks.size))
   pure { raw, rootAlg := some rootPk.algorithm, symbols := tokenSt, blocks := decodedBlocks }
 
 private def liftCrypto {m : Type → Type} [Monad m] {α : Type}
@@ -456,27 +460,38 @@ def addCode (auth : Authorizer) (code : String) (params : Params := {}) :
     policies := auth.policies ++ parsed.policies
   }
 
+/-- Validate and symbol-remap a single decoded block into `dstSt`. -/
+def addTokenBlockStep (i : Nat) (blk : Protobuf.Block) (extKey : Option PublicKey)
+    (tokenSt dstSt : SymbolTable) :
+    Except AuthError (SymbolTable × SymbolTable × LoadedBlock) := do
+  let is3p := extKey.isSome
+  let (nextTokenSt, blockSt) ← match tokenSt.forBlock is3p blk.symbols blk.publicKeys with
+    | .ok pair => pure pair
+    | .error e => throw (.symbol e)
+  validateBlockAst i blk
+  let (remapped, dstSt') ← match (remapBlock blockSt blk extKey).run dstSt with
+    | .ok pair => pure pair
+    | .error e => throw (.symbol e)
+  pure (nextTokenSt, dstSt', remapped)
+
+def addTokenBlocksLoop (i : Nat) (blks : List Protobuf.Block) (sbs : List SignedBlock)
+    (tokenSt dstSt : SymbolTable) (acc : Array LoadedBlock) :
+    Except AuthError (SymbolTable × Array LoadedBlock) :=
+  match blks with
+  | [] => pure (dstSt, acc)
+  | blk :: restBlks => do
+      let (extKey, restSbs) := match sbs with
+        | sb :: more => (sb.externalSignature.map (·.publicKey), more)
+        | []         => (none, [])
+      let (nextTokenSt, dstSt', remapped) ← addTokenBlockStep i blk extKey tokenSt dstSt
+      addTokenBlocksLoop (i + 1) restBlks restSbs nextTokenSt dstSt' (acc.push remapped)
+
 /-- Load a verified `Token` into `auth`, validating block ASTs and remapping all symbols/public keys
     (including isolated third-party blocks) into `auth.symbols`. -/
 def addToken (auth : Authorizer) (tok : Token) : Except AuthError Authorizer := do
-  let allSigned := #[tok.raw.authority] ++ tok.raw.blocks
-  let mut tokenSt := SymbolTable.empty
-  let mut dstSt := auth.symbols
-  let mut loaded : Array LoadedBlock := Array.mkEmpty tok.blocks.size
-  for h : i in [0 : tok.blocks.size] do
-    let blk := tok.blocks[i]
-    let extKey := allSigned[i]?.bind fun sb => sb.externalSignature.map (·.publicKey)
-    let is3p := extKey.isSome
-    let (nextTokenSt, blockSt) ← match tokenSt.forBlock is3p blk.symbols blk.publicKeys with
-      | .ok pair => pure pair
-      | .error e => throw (.symbol e)
-    validateBlockAst i blk
-    let (remapped, dstSt') ← match (remapBlock blockSt blk extKey).run dstSt with
-      | .ok pair => pure pair
-      | .error e => throw (.symbol e)
-    tokenSt := nextTokenSt
-    dstSt := dstSt'
-    loaded := loaded.push remapped
+  let (dstSt, loaded) ←
+    addTokenBlocksLoop 0 tok.blocks.toList (tok.raw.authority :: tok.raw.blocks.toList)
+      SymbolTable.empty auth.symbols (Array.mkEmpty tok.blocks.size)
   pure { auth with symbols := dstSt, tokenBlocks := loaded }
 
 /-- Collect verified external public keys aligned with block indices `0 .. tokenBlocks.size - 1`. -/
@@ -484,43 +499,27 @@ def blockExternalKeys (auth : Authorizer) : Array (Option PublicKey) :=
   auth.tokenBlocks.map (·.externalKey)
 
 /-- Build the base `World` containing all authorizer and token-block base facts. -/
-private def initWorld (auth : Authorizer) : World := Id.run do
-  let mut w := auth.world.addFacts .authorizer auth.facts
-  for h : i in [0 : auth.tokenBlocks.size] do
-    w := w.addFacts (.block i) auth.tokenBlocks[i].facts
-  return w
+def initWorld (auth : Authorizer) : World :=
+  (auth.tokenBlocks.foldl (init := (auth.world.addFacts .authorizer auth.facts, 0))
+    fun (w, i) blk => (w.addFacts (.block i) blk.facts, i + 1)).1
 
 /-- Collect all scoped rules (authorizer rules followed by token-block rules in block order). -/
-private def allScopedRules (auth : Authorizer) : Array ScopedRule := Id.run do
-  let mut out : Array ScopedRule := #[]
-  for r in auth.rules do
-    out := out.push { origin := .authorizer, rule := r, blockScopes := auth.scopes }
-  for h : i in [0 : auth.tokenBlocks.size] do
-    let blk := auth.tokenBlocks[i]
-    for r in blk.rules do
-      out := out.push { origin := .block i, rule := r, blockScopes := blk.scopes }
-  return out
+def allScopedRules (auth : Authorizer) : Array ScopedRule :=
+  let authRules := auth.rules.map fun r =>
+    { origin := .authorizer, rule := r, blockScopes := auth.scopes }
+  (auth.tokenBlocks.foldl (init := (authRules, 0)) fun (out, i) blk =>
+    let blkRules := blk.rules.map fun r =>
+      { origin := .block i, rule := r, blockScopes := blk.scopes }
+    (out ++ blkRules, i + 1)).1
 
 /-- Collect all scoped checks (authorizer checks first, then each token block in order). -/
-private def allScopedChecks (auth : Authorizer) : Array ScopedCheck := Id.run do
-  let mut out : Array ScopedCheck := #[]
-  for h : j in [0 : auth.checks.size] do
-    out := out.push {
-      origin := .authorizer
-      checkIndex := j
-      check := auth.checks[j]
-      blockScopes := auth.scopes
-    }
-  for h : i in [0 : auth.tokenBlocks.size] do
-    let blk := auth.tokenBlocks[i]
-    for h2 : j in [0 : blk.checks.size] do
-      out := out.push {
-        origin := .block i
-        checkIndex := j
-        check := blk.checks[j]
-        blockScopes := blk.scopes
-      }
-  return out
+def allScopedChecks (auth : Authorizer) : Array ScopedCheck :=
+  let authChecks := auth.checks.mapIdx fun j c =>
+    { origin := .authorizer, checkIndex := j, check := c, blockScopes := auth.scopes }
+  (auth.tokenBlocks.foldl (init := (authChecks, 0)) fun (out, i) blk =>
+    let blkChecks := blk.checks.mapIdx fun j c =>
+      { origin := .block i, checkIndex := j, check := c, blockScopes := blk.scopes }
+    (out ++ blkChecks, i + 1)).1
 
 private def lookupCheck (auth : Authorizer) (origin : Origin) (checkIndex : Nat) : Check :=
   match origin with

@@ -205,7 +205,7 @@ def blockPayloadAt (tok : RawToken) (i : Nat) : Except CryptoError ByteArray :=
 /-- Pure predicate characterizing `verifyChain S.toSignatureSuite rootPk tok allowSealed = .ok ()`. -/
 def ChainValid {ι : Type} {spec : OracleSpec ι} (S : DeterministicSuite spec)
     (rootPk : PublicKey) (tok : RawToken) (allowSealed : Bool := true) : Prop :=
-  (allowSealed = true ∨ tok.isSealed = false) ∧
+  ((allowSealed = true ∨ tok.isSealed = false) ∧ tok.authority.externalSignature = none) ∧
   (∀ i ≤ tok.blocks.size,
     ∃ msg, blockPayloadAt tok i = .ok msg ∧
       S.verifyFn (blockKey rootPk tok i).algorithm (blockKey rootPk tok i).bytes
@@ -377,100 +377,110 @@ theorem verifyChain_ok_iff {ι : Type} {spec : OracleSpec ι}
       cases allowSealed <;> cases hts : tok.isSealed <;> simp_all
     constructor
     · intro h; cases h
-    · rintro ⟨hA, _⟩; cases hA with | inl h => simp [h1.1] at h | inr h => simp [h1.2] at h
+    · rintro ⟨⟨hA, _⟩, _⟩; cases hA with | inl h => simp [h1.1] at h | inr h => simp [h1.2] at h
   · have hsealOk : allowSealed = true ∨ tok.isSealed = false := by
       cases allowSealed <;> cases hts : tok.isSealed <;> simp_all
     simp only [hseal]
-    have hauthPay : blockPayloadAt tok 0 =
-        Payload.blockPayload tok.authority.version tok.authority.block tok.authority.nextKey
-          none (tok.authority.externalSignature.map (·.signature)) := rfl
-    cases hp0 : Payload.blockPayload tok.authority.version tok.authority.block tok.authority.nextKey
-        none (tok.authority.externalSignature.map (·.signature)) with
-    | error e =>
-        simp only [bind, Except.bind]
+    cases hext0 : tok.authority.externalSignature with
+    | some ext =>
+        simp only [Option.isSome_some, ↓reduceIte, throw, throwThe, MonadExceptOf.throw,
+          bind, Except.bind]
         constructor
         · intro h; cases h
-        · rintro ⟨_, hB, _⟩
-          obtain ⟨msg, hmsg, _⟩ := hB 0 (Nat.zero_le _)
-          rw [hauthPay, hp0] at hmsg; cases hmsg
-    | ok authPayload =>
-        by_cases hv0 : S.verifyFn rootPk.algorithm rootPk.bytes authPayload tok.authority.signature = true
-        · simp only [bind, Except.bind, hv0, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-          rw [Std.Legacy.Range.forIn'_eq_forIn'_range']
-          have hrange_sz : ([:tok.blocks.size] : Std.Legacy.Range).size = tok.blocks.size := by
-            simp [Std.Legacy.Range.size]
-          simp only [hrange_sz]
-          rw [list_forIn'_eq_forIn _ _ _ (verifyBlockStepFn S tok) (fun i hi s => by
-            have hi_lt : i < tok.blocks.size := by rw [List.mem_range'_1] at hi; omega
-            dsimp only [verifyBlockStepFn]
-            rw [blockAt_succ_of_lt tok hi_lt]
-            cases hp : Payload.blockPayload tok.blocks[i].version tok.blocks[i].block
-                tok.blocks[i].nextKey (some s.2.1)
-                (tok.blocks[i].externalSignature.map (·.signature)) with
-            | error e => simp
-            | ok payload =>
-                cases hex : tok.blocks[i].externalSignature with
-                | none =>
-                    cases hv : S.verifyFn s.1.algorithm s.1.bytes payload tok.blocks[i].signature <;>
-                      simp [hv, pure, Except.pure, throw, throwThe, MonadExceptOf.throw]
-                | some ext =>
-                    cases hev : S.verifyFn ext.publicKey.algorithm ext.publicKey.bytes
-                        (Payload.externalPayloadV1 tok.blocks[i].block s.2.1) ext.signature <;>
-                    cases hv : S.verifyFn s.1.algorithm s.1.bytes payload tok.blocks[i].signature <;>
-                      simp [hev, hv, pure, Except.pure, throw, throwThe, MonadExceptOf.throw])]
-          have hloop := verifyLoop_ok_iff S rootPk tok tok.blocks.size 0 (Nat.zero_add _)
-          simp only [blockAt] at hloop
-          constructor
-          · intro hok
-            cases hfor : forIn (List.range' 0 tok.blocks.size 1)
-                (tok.authority.nextKey, tok.authority.signature, tok.authority)
-                (verifyBlockStepFn S tok) with
-            | error e => simp only [hfor] at hok; cases hok
-            | ok st =>
-                simp only [hfor] at hok
-                obtain ⟨rfl, hall⟩ := (hloop st).mp hfor
-                refine ⟨hsealOk, fun i hi => ?_, fun i hi1 hi2 ext hext => (hall i (by omega) hi2).2 ext hext, ?_⟩
-                · cases i with
-                  | zero => exact ⟨authPayload, by rw [hauthPay, hp0], hv0⟩
-                  | succ k => exact (hall (k + 1) (Nat.succ_pos k) hi).1
-                · cases hpr : tok.proof with
-                  | nextSecret skBytes =>
-                      simp only [hpr] at hok ⊢
-                      split at hok
-                      · cases hok
-                      · rename_i hneq
-                        simpa [bne_iff_ne] using hneq
-                  | finalSignature finalSig =>
-                      simp only [hpr] at hok
-                      split at hok
-                      · cases hok
-                      · cases h : S.verifyFn tok.lastBlock.nextKey.algorithm tok.lastBlock.nextKey.bytes
-                            (Payload.sealPayload tok.lastBlock.block tok.lastBlock.nextKey tok.lastBlock.signature)
-                            finalSig <;> simp_all
-          · rintro ⟨_, hB, hE, hProof⟩
-            have hfor : forIn (List.range' 0 tok.blocks.size 1)
-                (tok.authority.nextKey, tok.authority.signature, tok.authority)
-                (verifyBlockStepFn S tok) =
-                .ok (tok.lastBlock.nextKey, tok.lastBlock.signature, tok.lastBlock) :=
-              (hloop _).mpr ⟨rfl, fun j hj1 hj2 => ⟨hB j hj2, hE j hj1 hj2⟩⟩
-            rw [hfor]
-            cases hpr : tok.proof with
-            | nextSecret skBytes =>
-                rw [hpr] at hProof
-                simp [hProof]
-            | finalSignature finalSig =>
-                rw [hpr] at hProof
-                simp [hProof]
-        · have hv0f : S.verifyFn rootPk.algorithm rootPk.bytes authPayload tok.authority.signature = false :=
-            Bool.eq_false_iff.mpr hv0
-          simp only [bind, Except.bind, hv0f, Bool.not_false, ↓reduceIte, throw, throwThe,
-            MonadExceptOf.throw]
-          constructor
-          · intro h; cases h
-          · rintro ⟨_, hB, _⟩
-            obtain ⟨msg, hmsg, hv'⟩ := hB 0 (Nat.zero_le _)
-            rw [hauthPay, hp0] at hmsg; cases hmsg
-            exact absurd hv' hv0
+        · rintro ⟨⟨_, hno⟩, _⟩; cases hno
+    | none =>
+        simp only [Option.isSome_none, Option.map_none, Bool.false_eq_true, ↓reduceIte]
+        have hauthPay : blockPayloadAt tok 0 =
+            Payload.blockPayload tok.authority.version tok.authority.block tok.authority.nextKey
+              none none := by
+          simp [blockPayloadAt, blockAt, prevSigAt, hext0]
+        cases hp0 : Payload.blockPayload tok.authority.version tok.authority.block tok.authority.nextKey
+            none none with
+        | error e =>
+            simp only [bind, Except.bind]
+            constructor
+            · intro h; cases h
+            · rintro ⟨_, hB, _⟩
+              obtain ⟨msg, hmsg, _⟩ := hB 0 (Nat.zero_le _)
+              rw [hauthPay, hp0] at hmsg; cases hmsg
+        | ok authPayload =>
+            by_cases hv0 : S.verifyFn rootPk.algorithm rootPk.bytes authPayload tok.authority.signature = true
+            · simp only [bind, Except.bind, hv0, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+              rw [Std.Legacy.Range.forIn'_eq_forIn'_range']
+              have hrange_sz : ([:tok.blocks.size] : Std.Legacy.Range).size = tok.blocks.size := by
+                simp [Std.Legacy.Range.size]
+              simp only [hrange_sz]
+              rw [list_forIn'_eq_forIn _ _ _ (verifyBlockStepFn S tok) (fun i hi s => by
+                have hi_lt : i < tok.blocks.size := by rw [List.mem_range'_1] at hi; omega
+                dsimp only [verifyBlockStepFn]
+                rw [blockAt_succ_of_lt tok hi_lt]
+                cases hp : Payload.blockPayload tok.blocks[i].version tok.blocks[i].block
+                    tok.blocks[i].nextKey (some s.2.1)
+                    (tok.blocks[i].externalSignature.map (·.signature)) with
+                | error e => simp
+                | ok payload =>
+                    cases hex : tok.blocks[i].externalSignature with
+                    | none =>
+                        cases hv : S.verifyFn s.1.algorithm s.1.bytes payload tok.blocks[i].signature <;>
+                          simp [hv, pure, Except.pure, throw, throwThe, MonadExceptOf.throw]
+                    | some ext =>
+                        cases hev : S.verifyFn ext.publicKey.algorithm ext.publicKey.bytes
+                            (Payload.externalPayloadV1 tok.blocks[i].block s.2.1) ext.signature <;>
+                        cases hv : S.verifyFn s.1.algorithm s.1.bytes payload tok.blocks[i].signature <;>
+                          simp [hev, hv, pure, Except.pure, throw, throwThe, MonadExceptOf.throw])]
+              have hloop := verifyLoop_ok_iff S rootPk tok tok.blocks.size 0 (Nat.zero_add _)
+              simp only [blockAt] at hloop
+              constructor
+              · intro hok
+                cases hfor : forIn (List.range' 0 tok.blocks.size 1)
+                    (tok.authority.nextKey, tok.authority.signature, tok.authority)
+                    (verifyBlockStepFn S tok) with
+                | error e => simp only [hfor] at hok; cases hok
+                | ok st =>
+                    simp only [hfor] at hok
+                    obtain ⟨rfl, hall⟩ := (hloop st).mp hfor
+                    refine ⟨⟨hsealOk, trivial⟩, fun i hi => ?_, fun i hi1 hi2 ext hext => (hall i (by omega) hi2).2 ext hext, ?_⟩
+                    · cases i with
+                      | zero => exact ⟨authPayload, by rw [hauthPay, hp0], hv0⟩
+                      | succ k => exact (hall (k + 1) (Nat.succ_pos k) hi).1
+                    · cases hpr : tok.proof with
+                      | nextSecret skBytes =>
+                          simp only [hpr] at hok ⊢
+                          split at hok
+                          · cases hok
+                          · rename_i hneq
+                            simpa [bne_iff_ne] using hneq
+                      | finalSignature finalSig =>
+                          simp only [hpr] at hok
+                          split at hok
+                          · cases hok
+                          · cases h : S.verifyFn tok.lastBlock.nextKey.algorithm tok.lastBlock.nextKey.bytes
+                                (Payload.sealPayload tok.lastBlock.block tok.lastBlock.nextKey tok.lastBlock.signature)
+                                finalSig <;> simp_all
+              · rintro ⟨_, hB, hE, hProof⟩
+                have hfor : forIn (List.range' 0 tok.blocks.size 1)
+                    (tok.authority.nextKey, tok.authority.signature, tok.authority)
+                    (verifyBlockStepFn S tok) =
+                    .ok (tok.lastBlock.nextKey, tok.lastBlock.signature, tok.lastBlock) :=
+                  (hloop _).mpr ⟨rfl, fun j hj1 hj2 => ⟨hB j hj2, hE j hj1 hj2⟩⟩
+                rw [hfor]
+                cases hpr : tok.proof with
+                | nextSecret skBytes =>
+                    rw [hpr] at hProof
+                    simp [hProof]
+                | finalSignature finalSig =>
+                    rw [hpr] at hProof
+                    simp [hProof]
+            · have hv0f : S.verifyFn rootPk.algorithm rootPk.bytes authPayload tok.authority.signature = false :=
+                Bool.eq_false_iff.mpr hv0
+              simp only [bind, Except.bind, hv0f, Bool.not_false, ↓reduceIte, throw, throwThe,
+                MonadExceptOf.throw]
+              constructor
+              · intro h; cases h
+              · rintro ⟨_, hB, _⟩
+                obtain ⟨msg, hmsg, hv'⟩ := hB 0 (Nat.zero_le _)
+                rw [hauthPay, hp0] at hmsg; cases hmsg
+                exact absurd hv' hv0
 
 /-! ## 4. Chain Completeness from `SignatureAlg.PerfectlyComplete` -/
 
@@ -560,7 +570,7 @@ private lemma push_preserves_chainValid {ι : Type} {spec : OracleSpec ι}
         (Payload.externalPayloadV1 newBlk.block tok.lastBlock.signature) ext.signature = true)
     (hNewSk : (⟨newBlk.nextKey.algorithm, S.publicOfSk newBlk.nextKey.algorithm nextSk⟩ : PublicKey) = newBlk.nextKey) :
     ChainValid S rootPk { tok with blocks := tok.blocks.push newBlk, proof := .nextSecret nextSk } true := by
-  obtain ⟨_, hB, hE, _⟩ := hValid
+  obtain ⟨⟨_, hAuthExt⟩, hB, hE, _⟩ := hValid
   let tok' : RawToken := { tok with blocks := tok.blocks.push newBlk, proof := .nextSecret nextSk }
   have hblk_old : ∀ i ≤ tok.blocks.size, blockAt tok' i = blockAt tok i := by
     intro i hi; cases i with
@@ -581,7 +591,7 @@ private lemma push_preserves_chainValid {ι : Type} {spec : OracleSpec ι}
     intro i hi; simp [blockPayloadAt, hblk_old i hi, hprev_old i hi]
   have hblk_new : blockAt tok' (tok.blocks.size + 1) = newBlk := by simp [tok', blockAt]
   have hlast_new : tok'.lastBlock = newBlk := by rw [lastBlock_eq_blockAt]; simp [tok', hblk_new]
-  refine ⟨Or.inl rfl, fun i hi => ?_, fun i hi1 hi2 ext hext => ?_, ?_⟩
+  refine ⟨⟨Or.inl rfl, hAuthExt⟩, fun i hi => ?_, fun i hi1 hi2 ext hext => ?_, ?_⟩
   · simp only [Array.size_push] at hi
     by_cases hlt : i ≤ tok.blocks.size
     · rw [hpay_old i hlt, hkey_old i hlt, hblk_old i hlt]; exact hB i hlt
@@ -630,7 +640,7 @@ private lemma createAuthority_honest
   subst hres
   rw [S.keygen_pk rootAlg _ hroot] at hsig
   have hv := verifyFn_eq_true_of_perfectlyComplete S rootAlg (hComp rootAlg) hroot msg hsig
-  refine ⟨_, rfl, ⟨Or.inl rfl, fun i hi => ?_, fun i hi1 hi2 => by simp at hi2; omega, ?_⟩,
+  refine ⟨_, rfl, ⟨⟨Or.inl rfl, rfl⟩, fun i hi => ?_, fun i hi1 hi2 => by simp at hi2; omega, ?_⟩,
     hNonEmpty _ _ _ _ _ hsig, nextSk, rfl, hnext⟩
   · have hi0 : i = 0 := Nat.eq_zero_of_le_zero hi
     subst hi0; exact ⟨msg, hmsg, hv⟩
@@ -746,7 +756,7 @@ private lemma seal_honest
     {res : Except CryptoError RawToken}
     (hres : res ∈ support (Biscuit.Crypto.seal S.toSignatureSuite tok)) :
     ∃ tok', res = .ok tok' ∧ ChainValid S rootPk tok' true := by
-  obtain ⟨⟨_, hB, hE, _⟩, _, skLast, hproof, hkpLast⟩ := htok
+  obtain ⟨⟨⟨_, hAuthExt⟩, hB, hE, _⟩, _, skLast, hproof, hkpLast⟩ := htok
   unfold Biscuit.Crypto.seal at hres
   simp only [hproof, DeterministicSuite.toSignatureSuite, ExceptT.run_bind, ExceptT.run_pure,
     ExceptT.run_mk, bind_assoc, pure_bind] at hres
@@ -757,7 +767,7 @@ private lemma seal_honest
   rw [S.keygen_pk tok.lastBlock.nextKey.algorithm _ hkpLast] at hsig
   have hv := verifyFn_eq_true_of_perfectlyComplete S tok.lastBlock.nextKey.algorithm
     (hComp tok.lastBlock.nextKey.algorithm) hkpLast _ hsig
-  exact ⟨_, rfl, Or.inl rfl, hB, hE, hv⟩
+  exact ⟨_, rfl, ⟨Or.inl rfl, hAuthExt⟩, hB, hE, hv⟩
 
 /-- **Chain Completeness**: any token built via `createAuthority` + arbitrary `appendBlock` /
     `appendThirdPartyBlock` operations + optional `seal` passes `verifyChain` with probability 1

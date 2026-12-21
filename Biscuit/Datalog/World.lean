@@ -110,7 +110,7 @@ def resolveTrustedOrigins (currentOrigin : Origin)
 
 /-! ### Unification & Instantiation -/
 
-private def lookupTermBinding (bindings : Expr.Bindings) (id : UInt32) : Option Term :=
+def lookupTermBinding (bindings : Expr.Bindings) (id : UInt32) : Option Term :=
   match bindings.find? (fun p => p.1 == id) with
   | some (_, t) => some t
   | none => none
