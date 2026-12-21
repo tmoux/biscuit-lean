@@ -13,7 +13,6 @@ Lean 4 implementation and formal verification of [Eclipse Biscuit](https://githu
 ## Docs
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
 
 ## Setup & Build
 
