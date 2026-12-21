@@ -36,8 +36,11 @@ structure RawToken where
   proof     : Proof
   deriving BEq
 
-/-- Request sent to an external issuer to create a third-party block (`ThirdPartyBlockRequest`). -/
+/-- Request sent to an external issuer to create a third-party block (`ThirdPartyBlockRequest`
+    in `schema.proto`, including legacy fields for wire compatibility). -/
 structure ThirdPartyBlockRequest where
+  legacyPreviousKey : Option PublicKey := none
+  legacyPublicKeys  : Array PublicKey := #[]
   previousSignature : Signature
   deriving BEq
 
@@ -170,7 +173,7 @@ def verifyChain {m : Type → Type} [Monad m] (suite : SignatureSuite m)
   if !allowSealed && tok.isSealed then
     throw (.backendError "sealed tokens are not allowed")
   if tok.authority.externalSignature.isSome then
-    throw (.invalidExternalSignature 0)
+    throw .authorityCannotHaveExternalSignature
   let authPayload ← Payload.blockPayload tok.authority.version
       tok.authority.block tok.authority.nextKey none
       (tok.authority.externalSignature.map (·.signature))

@@ -61,6 +61,8 @@ private def fmtAuthErr (st : SymbolTable) : AuthError → String
   | .invalidBlockFact i j e => s!"invalidBlockFact({i}, {j}, {repr e})"
   | .invalidBlockRule i j r e => s!"invalidBlockRule({i}, {j}, {printRule st r}, {repr e})"
   | .invalidBlockCheck i j e => s!"invalidBlockCheck({i}, {j}, {repr e})"
+  | .invalidPolicy j e => s!"invalidPolicy({j}, {repr e})"
+  | .invalidAuthorizerScope => "invalidAuthorizerScope"
   | .datalog e => s!"datalog({repr e})"
   | .unauthorized pol cs => s!"unauthorized({repr pol}, {cs.size} checks)"
   | .noMatchingPolicy cs => s!"noMatchingPolicy({cs.size} checks)"
@@ -360,7 +362,7 @@ private def testRustToLean (biscuitBin : String) (tmpDir : System.FilePath) (alg
   let leanReq ← expectOk s!"{tag} cross3p req" (createThirdPartyRequest leanTok) (fmtAuthErr {})
   let leanReqPath := tmpDir / s!"lean_3p_req_{algName alg}.bin"
   IO.FS.writeBinFile leanReqPath
-    (encodeThirdPartyBlockRequest { previousSignature := leanReq.previousSignature })
+    (encodeThirdPartyBlockRequest leanReq)
   let rustSigned3pPath := tmpDir / s!"rust_signed_3p_{algName alg}.bin"
   let rustSigned3pBytes ← runCliCaptureBytes biscuitBin
     #["generate-third-party-block", "--raw-input", "--raw-output",

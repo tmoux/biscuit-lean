@@ -101,7 +101,7 @@ def decodeAuthorizerPolicies (buf : ByteArray) (limits : DecodeLimits := {}) :
 
 /-! ### Third-Party Block Exchange Messages -/
 
-def encodeThirdPartyBlockRequest (req : Protobuf.ThirdPartyBlockRequest) : ByteArray :=
+def encodeThirdPartyBlockRequest (req : Crypto.ThirdPartyBlockRequest) : ByteArray :=
   let out := match req.legacyPreviousKey with
     | none    => ByteArray.empty
     | some pk => fieldMessage 1 (encodePublicKey pk)
@@ -110,7 +110,7 @@ def encodeThirdPartyBlockRequest (req : Protobuf.ThirdPartyBlockRequest) : ByteA
   out ++ fieldBytes 3 req.previousSignature
 
 def decodeThirdPartyBlockRequestSlice (depth : Nat) (buf : ByteArray) (pos endPos : Nat) :
-    Except DecodeError Protobuf.ThirdPartyBlockRequest :=
+    Except DecodeError Crypto.ThirdPartyBlockRequest :=
   match depth with
   | 0 => .error .depthLimitExceeded
   | depth' + 1 => do
@@ -133,7 +133,7 @@ def decodeThirdPartyBlockRequestSlice (depth : Nat) (buf : ByteArray) (pos endPo
       pure { legacyPreviousKey := lpk?, legacyPublicKeys := lpks, previousSignature }
 
 def decodeThirdPartyBlockRequest (buf : ByteArray) (limits : DecodeLimits := {}) :
-    Except DecodeError Protobuf.ThirdPartyBlockRequest :=
+    Except DecodeError Crypto.ThirdPartyBlockRequest :=
   decodeTopLevel limits buf decodeThirdPartyBlockRequestSlice
 
 def encodeThirdPartyBlockContents (c : Crypto.ThirdPartyBlockContents) : ByteArray :=

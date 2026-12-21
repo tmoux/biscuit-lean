@@ -50,7 +50,6 @@ inductive DecodeError where
   | invalidUtf8
   | depthLimitExceeded
   | sizeLimitExceeded
-  | trailingBytes
   | invalidFfiName (message : String)
   deriving Repr, DecidableEq, BEq
 
@@ -81,14 +80,6 @@ structure AuthorizerPolicies where
   rules    : Array Rule := #[]
   checks   : Array Check := #[]
   policies : Array Policy := #[]
-  deriving BEq
-
-/-- Request sent to an external signer (`ThirdPartyBlockRequest` in `schema.proto`,
-    including legacy fields for wire-level detection of outdated implementations). -/
-structure ThirdPartyBlockRequest where
-  legacyPreviousKey : Option PublicKey := none
-  legacyPublicKeys  : Array PublicKey := #[]
-  previousSignature : ByteArray
   deriving BEq
 
 /-- Derived facts grouped by origin set (`GeneratedFacts` in `schema.proto`). -/
@@ -291,12 +282,6 @@ def fieldInt64 (num : UInt32) (v : Int64) : ByteArray :=
 def fieldBool (num : UInt32) (b : Bool) : ByteArray :=
   fieldVarint num (if b then 1 else 0)
 
-def fieldFixed32 (num : UInt32) (v : UInt32) : ByteArray :=
-  encodeTag num .fixed32 ++ encodeFixed32 v
-
-def fieldFixed64 (num : UInt32) (v : UInt64) : ByteArray :=
-  encodeTag num .fixed64 ++ encodeFixed64 v
-
 def fieldBytes (num : UInt32) (b : ByteArray) : ByteArray :=
   encodeTag num .lengthDelimited ++ encodeBytes b
 
@@ -306,31 +291,11 @@ def fieldString (num : UInt32) (s : String) : ByteArray :=
 def fieldMessage (num : UInt32) (encoded : ByteArray) : ByteArray :=
   fieldBytes num encoded
 
-def encodePackedVarints (num : UInt32) (vals : Array UInt64) : ByteArray :=
-  if vals.isEmpty then ByteArray.empty
-  else
-    let body := vals.foldl (init := ByteArray.empty) fun acc v => acc ++ encodeVarint v
-    fieldBytes num body
-
 def encodePackedUInt32s (num : UInt32) (vals : Array UInt32) : ByteArray :=
   if vals.isEmpty then ByteArray.empty
   else
     let body := vals.foldl (init := ByteArray.empty) fun acc v => acc ++ encodeUInt32 v
     fieldBytes num body
-
-def decodePackedVarints (buf : ByteArray) (pos endPos : Nat) : Except DecodeError (Array UInt64) :=
-  let rec loop (fuel cur : Nat) (acc : Array UInt64) : Except DecodeError (Array UInt64) :=
-    if cur ≥ endPos then
-      if cur == endPos then .ok acc else .error .unexpectedEof
-    else match fuel with
-    | 0 => .error .unexpectedEof
-    | fuel' + 1 =>
-        match decodeVarint buf cur with
-        | .error e => .error e
-        | .ok (v, next) =>
-            if next ≤ cur || next > endPos then .error .unexpectedEof
-            else loop fuel' next (acc.push v)
-  loop (endPos - pos) pos #[]
 
 def decodePackedUInt32s (buf : ByteArray) (pos endPos : Nat) : Except DecodeError (Array UInt32) :=
   let rec loop (fuel cur : Nat) (acc : Array UInt32) : Except DecodeError (Array UInt32) :=

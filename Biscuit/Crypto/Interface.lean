@@ -191,14 +191,6 @@ def ecdsaOtherForm (alg : Algorithm) (sig : Signature) : Except CryptoError Sign
   let (r, s) ← decodeDerEcdsaSig alg sig
   return encodeDerEcdsaSig r (n - s)
 
-/-- Normalize an ECDSA DER signature to canonical low-`s` form (`s ≤ n / 2`). -/
-def ecdsaNormalizeLowS (alg : Algorithm) (sig : Signature) : Except CryptoError Signature := do
-  let some n := alg.ecdsaOrder?
-    | throw (.unsupportedAlgorithm alg)
-  let (r, s) ← decodeDerEcdsaSig alg sig
-  let sLow := if s > n / 2 then n - s else s
-  return encodeDerEcdsaSig r sLow
-
 /-- Validate public key wire format per Biscuit `SPECIFICATIONS.md`. -/
 def validatePublicKey (pk : PublicKey) : Except CryptoError Unit := do
   let expected := pk.algorithm.publicKeySize

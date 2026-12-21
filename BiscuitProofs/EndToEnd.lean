@@ -840,7 +840,7 @@ def loadAuthorityBlock (auth0 : Authorizer) (authBlk : Protobuf.Block) :
     Except AuthError Authorizer := do
   let (_, dstSt', loaded0) ←
     Authorizer.addTokenBlockStep 0 authBlk none SymbolTable.empty auth0.symbols
-  pure { auth0 with symbols := dstSt', tokenBlocks := #[loaded0] }
+  pure { auth0 with symbols := dstSt', tokenBlocks := #[loaded0], world := {}, worldConverged := false }
 
 /-- Any single-block token with `tok.blocks = #[authBlk]` and no authority external signature
     loads identically to `loadAuthorityBlock auth0 authBlk`. -/
@@ -868,6 +868,7 @@ private theorem addToken_authority_split (auth0 authHonest auth' : Authorizer) (
     auth'.scopes = authHonest.scopes ∧ auth'.facts = authHonest.facts ∧
     auth'.rules = authHonest.rules ∧ auth'.checks = authHonest.checks ∧
     auth'.policies = authHonest.policies ∧ auth'.world = authHonest.world ∧
+    auth'.worldConverged = false ∧ authHonest.worldConverged = false ∧
     auth'.limits = authHonest.limits ∧ auth'.ffi = authHonest.ffi := by
   unfold loadAuthorityBlock at hloadHonest
   unfold Authorizer.addToken at hadd
@@ -888,7 +889,7 @@ private theorem addToken_authority_split (auth0 authHonest auth' : Authorizer) (
           subst hadd
           obtain ⟨hext, suf, hsuf⟩ := addTokenBlocksLoop_extends restBlks tok'.raw.blocks.toList 1
             res0.1 res0.2.1 ((Array.mkEmpty tok'.blocks.size).push res0.2.2) res.1 res.2 hloop
-          refine ⟨hext, ⟨suf, ?_⟩, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+          refine ⟨hext, ⟨suf, ?_⟩, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
           rw [hsuf]; simp [Array.mkEmpty]
 
 /-! ### 4b. `Authorizer` Multi-Block Split & `authorize` Characterization -/
@@ -942,15 +943,16 @@ private theorem allScopedChecks_foldl_append :
       obtain ⟨extra, heq⟩ := allScopedChecks_foldl_append rest (acc ++ blkChecks) (k + 1)
       exact ⟨blkChecks ++ extra, by rw [heq]; exact Array.ext' (by simp)⟩
 
-/-- Exact characterization of `Authorizer.authorize = .allow idx` via `AuthorizesScoped`. -/
-theorem authorize_allow_iff (auth : Authorizer) (idx : Nat) :
+/-- Exact characterization of `Authorizer.authorize = .allow idx` via `AuthorizesScoped`
+    for an un-converged `Authorizer` (e.g., freshly returned by `addToken`). -/
+theorem authorize_allow_iff (auth : Authorizer) (idx : Nat) (hnc : auth.worldConverged = false) :
     auth.authorize = .allow idx ↔
       AuthorizesScoped auth.initWorld auth.allScopedRules auth.allScopedChecks
         auth.policies auth.symbols auth.scopes auth.blockExternalKeys auth.limits auth.ffi idx := by
   constructor
   · intro h
     unfold Authorizer.authorize Authorizer.evaluate at h
-    dsimp only at h
+    simp only [hnc, Bool.false_eq_true, ↓reduceIte] at h
     cases hrun : auth.initWorld.runRules auth.allScopedRules auth.symbols auth.blockExternalKeys
         auth.limits auth.ffi with
     | error _ => rw [hrun] at h; cases h
@@ -984,7 +986,7 @@ theorem authorize_allow_iff (auth : Authorizer) (idx : Nat) :
                     · cases h
   · rintro ⟨w1, w2, w3, hrun, hchk, hpol⟩
     unfold Authorizer.authorize Authorizer.evaluate
-    simp [hrun, hchk, hpol]
+    simp [hnc, hrun, hchk, hpol]
 
 /-! ### 4c. Authority-Scope & Symbol-Closure Predicates on `Authorizer` -/
 
@@ -1050,7 +1052,7 @@ theorem parseToken_same_authority_implies_honest_allow {ι : Type} {spec : Oracl
     (hdecAuth : decodeBlock authData decodeLimits = .ok authBlk)
     (hnoAlg : NoSublist (tagPrefixList "ALGORITHM") authData.data.toList)
     (hloadHonest : loadAuthorityBlock auth0 authBlk = .ok authHonest)
-    (hcap : StepCapOk auth0.limits.maxSteps auth0.world.steps)
+    (hcap : StepCapOk auth0.limits.maxSteps 0)
     (hscoped : AuthorizerAuthorityScoped authHonest)
     (hsyms : AuthorizerSymsResolved authHonest)
     (hffi : FfiSymsOk authHonest.symbols auth0.ffi)
@@ -1098,12 +1100,12 @@ theorem parseToken_same_authority_implies_honest_allow {ι : Type} {spec : Oracl
     rw [hdataEq] at hdec0; rw [hdecAuth] at hdec0; exact Except.ok.inj hdec0.symm
   subst hblk0Eq
   -- Step 2 (`addToken_authority_split`): relate `auth'` to `authHonest`
-  obtain ⟨hext, ⟨attBlocks, htbEq⟩, hscopesEq, hfactsEq, hrulesEq, hchecksEq, hpolsEq, hworldEq, hlimEq, hffiEq⟩ :=
+  obtain ⟨hext, ⟨attBlocks, htbEq⟩, hscopesEq, hfactsEq, hrulesEq, hchecksEq, hpolsEq, hworldEq, hnc', hncH, hlimEq, hffiEq⟩ :=
     addToken_authority_split auth0 authHonest auth' tok' blk0 restBlks hblksList hnoExt hloadHonest hadd
   -- Extract the single loaded authority block of `authHonest`
   obtain ⟨loaded0, hhonestTb, hhonestLim, hhonestWorld, hhonestFfi⟩ :
       ∃ loaded0, authHonest.tokenBlocks = #[loaded0] ∧
-        authHonest.limits = auth0.limits ∧ authHonest.world = auth0.world ∧ authHonest.ffi = auth0.ffi := by
+        authHonest.limits = auth0.limits ∧ authHonest.world = {} ∧ authHonest.ffi = auth0.ffi := by
     unfold loadAuthorityBlock at hloadHonest
     simp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at hloadHonest
     cases hst : Authorizer.addTokenBlockStep 0 blk0 none SymbolTable.empty auth0.symbols with
@@ -1183,7 +1185,7 @@ theorem parseToken_same_authority_implies_honest_allow {ι : Type} {spec : Oracl
       (addFacts_worldSymsOk authHonest.symbols authHonest.world .authorizer authHonest.facts hSyWorld hSyFacts)
       hSyBlk0.1
   have hCapInit : StepCapOk authHonest.limits.maxSteps authHonest.initWorld.steps := by
-    have hstEq : authHonest.initWorld.steps = auth0.world.steps := by
+    have hstEq : authHonest.initWorld.steps = 0 := by
       unfold Authorizer.initWorld
       simp only [hhonestTb, ← Array.foldl_toList, List.foldl_cons, List.foldl_nil]
       have haddSteps : ∀ (w : World) (orig : Origin) (fs : Array Fact), (w.addFacts orig fs).steps = w.steps := by
@@ -1202,7 +1204,7 @@ theorem parseToken_same_authority_implies_honest_allow {ι : Type} {spec : Oracl
   -- Step 5 (`Monotonicity.attenuation_monotonicity_multi`): strip all attenuation blocks `1..m`
   have hAuth' : AuthorizesScoped auth'.initWorld auth'.allScopedRules auth'.allScopedChecks
       auth'.policies auth'.symbols auth'.scopes auth'.blockExternalKeys auth'.limits auth'.ffi idx :=
-    (authorize_allow_iff auth' idx).mp hallow
+    (authorize_allow_iff auth' idx hnc').mp hallow
   rw [hrulesSplit, hchecksSplit, hpolsEq, hscopesEq, hlimEq, hffiEq] at hAuth'
   have hAuthStripped : AuthorizesScoped authHonest.initWorld authHonest.allScopedRules
       authHonest.allScopedChecks authHonest.policies auth'.symbols authHonest.scopes
@@ -1234,7 +1236,7 @@ theorem parseToken_same_authority_implies_honest_allow {ι : Type} {spec : Oracl
       hHonestInitSyms hScAuth hHonestRulesProp hHonestChecksProp
       (fun pol hpol => ⟨hScPols pol hpol, hSyPols pol hpol⟩)
       (hhonestFfi ▸ hffi) hAuthStripped
-  exact (authorize_allow_iff authHonest idx).mpr hAuthHonest
+  exact (authorize_allow_iff authHonest idx hncH).mpr hAuthHonest
 
 /-! ### 4d. End-to-End Raw-Byte Authorization Unforgeability Experiment & Theorem -/
 
@@ -1293,7 +1295,7 @@ theorem biscuit_end_to_end_authorization_unforgeable
     (hdecAuth : decodeBlock authData decodeLimits = .ok authBlk)
     (hnoAlg : NoSublist (tagPrefixList "ALGORITHM") authData.data.toList)
     (hloadHonest : loadAuthorityBlock auth0 authBlk = .ok authHonest)
-    (hcap : StepCapOk auth0.limits.maxSteps auth0.world.steps)
+    (hcap : StepCapOk auth0.limits.maxSteps 0)
     (hscoped : AuthorizerAuthorityScoped authHonest)
     (hsyms : AuthorizerSymsResolved authHonest)
     (hffi : FfiSymsOk authHonest.symbols auth0.ffi)

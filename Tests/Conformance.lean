@@ -152,6 +152,8 @@ private def formatAuthErrorBrief (st : SymbolTable) : AuthError → String
   | .invalidBlockFact i j e => s!"invalidBlockFact({i}, {j}, {repr e})"
   | .invalidBlockRule i j r e => s!"invalidBlockRule({i}, {j}, {printRule st r}, {repr e})"
   | .invalidBlockCheck i j e => s!"invalidBlockCheck({i}, {j}, {repr e})"
+  | .invalidPolicy j e => s!"invalidPolicy({j}, {repr e})"
+  | .invalidAuthorizerScope => "invalidAuthorizerScope"
   | .datalog e => s!"datalog({repr e})"
   | .unauthorized pol cs =>
       let cStrs := cs.toList.map fun c => s!"({repr c.origin}, {c.checkIndex}, {printCheck st c.check})"
