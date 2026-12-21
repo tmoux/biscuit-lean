@@ -179,9 +179,6 @@ where
             | 34  => '"'
             | 92  => '\\'
             | 110 => '\n'
-            | 114 => '\r'
-            | 116 => '\t'
-            | 48  => Char.ofNat 0
             | other => Char.ofNat other.toNat
           go bs stopN (i + 2) (i + 2) (acc1.push c)
   termination_by stopN - i
@@ -242,6 +239,8 @@ where
 @[inline] def stmtKwName : StmtKw → String
   | .check => "check" | .reject => "reject" | .allow => "allow" | .deny => "deny"
 @[inline] def quantKwName (isAll : Bool) : String := if isAll then "all" else "any"
+@[inline] def boolKwName (b : Bool) : String := if b then "true" else "false"
+@[inline] def prefixColon (s : String) : String := ":" ++ s
 
 @[inline] def mkPosInt (n : NatTok) : RawTerm := .posInt n.val
 @[inline] def mkNegInt (p : USize × NatTok) : RawTerm := .negInt p.1 p.2
@@ -306,19 +305,20 @@ def biscuitLexer : StagedLexer ByteArray BTok BPayload :=
   let strChar :=
     mkBytes ((ByteSet.range 0x00 0x7F).diff (ByteSet.ofString "\"\\"))
       |ᵣ utf8NonAscii
-      |ᵣ (byte 92 ++ᵣ oneOf "\"\\nrt0")
+      |ᵣ (byte 92 ++ᵣ oneOf "\"\\n")
   let strLit := byte 34 ++ᵣ mkStar strChar ++ᵣ byte 34
   let d2 := digit ++ᵣ digit
+  let d4 := d2 ++ᵣ d2
   let dateLit :=
-    plus digit ++ᵣ char '-' ++ᵣ d2 ++ᵣ char '-' ++ᵣ d2 ++ᵣ oneOf "Tt"
+    d4 ++ᵣ char '-' ++ᵣ d2 ++ᵣ char '-' ++ᵣ d2 ++ᵣ oneOf "Tt"
       ++ᵣ d2 ++ᵣ char ':' ++ᵣ d2 ++ᵣ char ':' ++ᵣ d2
       ++ᵣ opt (char '.' ++ᵣ plus digit)
       ++ᵣ (oneOf "Zz" |ᵣ (oneOf "+-" ++ᵣ d2 ++ᵣ char ':' ++ᵣ d2))
-  let identStart := alpha |ᵣ utf8NonAscii
+  let identStart := alpha |ᵣ char '_' |ᵣ utf8NonAscii
   let identCont := alphaNum |ᵣ oneOf "_:" |ᵣ utf8NonAscii
   let identR := identStart ++ᵣ mkStar identCont
   let varR := char '$' ++ᵣ plus identCont
-  let hexR := string "hex:" ++ᵣ mkStar alphaNum
+  let hexR := string "hex:" ++ᵣ plus Lasp.Regex.hexDigit
   let pkR := (string "ed25519/" |ᵣ string "secp256r1/" |ᵣ string "secp384r1/") ++ᵣ plus Lasp.Regex.hexDigit
   let stmtKwR := string "check" |ᵣ string "reject" |ᵣ string "allow" |ᵣ string "deny"
   let cmpR :=
@@ -370,12 +370,27 @@ def biscuitLexer : StagedLexer ByteArray BTok BPayload :=
 private def t {ctx : List Type} (k : BTok) : Hoas ctx SAct BTok BPayload (BPayload k) :=
   Hoas.tok (Payload := BPayload) k
 
+private def colonIdentG {ctx : List Type} : Hoas ctx SAct BTok BPayload String :=
+  let colonTail : Hoas ctx SAct BTok BPayload String :=
+    fix fun ct =>
+      (t .colon *>> (act% prefixColon <$$> ct))
+      <|> t .ident
+      <|> (t .kwTrusting $>> const% "trusting")
+      <|> (act% stmtKwName  <$$> t .kwStmt)
+      <|> (act% quantKwName <$$> t .kwQuant)
+      <|> (t .kwOr          $>> const% "or")
+      <|> (act% boolKwName  <$$> t .kwBool)
+      <|> (t .kwNull        $>> const% "null")
+      <|> eps (const% "")
+  t .colon *>> (act% prefixColon <$$> colonTail)
+
 /-- Full Eclipse Biscuit v3.3 Datalog grammar using `Hoas.precedenceTable` for all 8 infix
     expression levels + prefix `!` + postfix `.method(...)` / `[idx]` in a single compiled parser. -/
 def biscuitGrammar : StagedGrammar BTok BPayload RawInput :=
   let nonLitIdentG : Hoas _ SAct BTok BPayload String :=
     choice
       [ t .ident
+      , colonIdentG
       , t .kwTrusting $>> const% "trusting"
       , act% stmtKwName  <$$> t .kwStmt
       , act% quantKwName <$$> t .kwQuant
@@ -499,6 +514,7 @@ def biscuitGrammar : StagedGrammar BTok BPayload RawInput :=
   let nonStmtIdentG : Hoas _ SAct BTok BPayload String :=
     choice
       [ t .ident
+      , colonIdentG
       , act% quantKwName <$$> t .kwQuant
       , t .kwOr $>> const% "or"
       ]
@@ -709,11 +725,13 @@ private partial def lowerTerm (allowVar : Bool) : RawTerm → LowerM Term
       | e0 :: rest =>
           let first ← lowerTerm false e0
           if first.isSet then fail "sets cannot contain nested sets"
+          if first.isArray then fail "sets cannot contain arrays"
           let firstTag := first.tagRank
           let mut out : Array Term := #[first]
           for e in rest do
             let elem ← lowerTerm false e
             if elem.isSet then fail "sets cannot contain nested sets"
+            if elem.isArray then fail "sets cannot contain arrays"
             if elem.tagRank != firstTag then fail "set elements must have the same type"
             if !out.contains elem then out := out.push elem
           return .set out
@@ -838,9 +856,16 @@ private def parsePubKeyRaw (raw : String) : LowerM PublicKey := do
       return { algorithm := alg, bytes := bs }
   | .error msg => fail msg
 
-private def lowerScope : RawScope → LowerM Scope
+private def checkValid (res : Except ValidationError Unit) : LowerM Unit :=
+  match res with
+  | .ok () => pure ()
+  | .error e => fail s!"invalid Datalog AST: {repr e}"
+
+private def lowerScope (allowPrevious : Bool := true) : RawScope → LowerM Scope
   | .kw "authority" => return .authority
-  | .kw "previous"  => return .previous
+  | .kw "previous"  =>
+      if allowPrevious then return .previous
+      else fail "'previous' scope is not allowed at authorizer block scope"
   | .kw _           => fail "expected scope ('authority', 'previous', '<alg>/<hex>', or '{param}')"
   | .pubKey raw     => return .publicKey (← internPk (← parsePubKeyRaw raw))
   | .param name => do
@@ -849,10 +874,10 @@ private def lowerScope : RawScope → LowerM Scope
       | some (_, pk) => return .publicKey (← internPk pk)
       | none => fail ("unbound public key parameter '{" ++ name ++ "}'")
 
-private def lowerScopes (raw : Array RawScope) : LowerM (Array Scope) := do
+private def lowerScopes (raw : Array RawScope) (allowPrevious : Bool := true) : LowerM (Array Scope) := do
   let mut out : Array Scope := Array.mkEmpty raw.size
   for s in raw do
-    out := out.push (← lowerScope s)
+    out := out.push (← lowerScope allowPrevious s)
   return out
 
 private def lowerPred (allowVar : Bool) (p : RawPred) : LowerM Predicate := do
@@ -877,7 +902,9 @@ private def lowerQueries (raw : Array RawRuleBody) : LowerM (Array Rule) := do
   let mut out : Array Rule := Array.mkEmpty raw.size
   for rb in raw do
     let (b, e, s) ← lowerRuleBody rb
-    out := out.push { head := { name := querySym, terms := #[] }, body := b, expressions := e, scopes := s }
+    let q : Rule := { head := { name := querySym, terms := #[] }, body := b, expressions := e, scopes := s }
+    checkValid q.validate
+    out := out.push q
   return out
 
 private def lowerCheckClause (kw : StmtKw) (sub : String) (qs : Array RawRuleBody) : LowerM Check := do
@@ -888,7 +915,9 @@ private def lowerCheckClause (kw : StmtKw) (sub : String) (qs : Array RawRuleBod
     | .reject, "if" => pure CheckKind.reject
     | .reject, _    => fail "expected 'if' after 'reject'"
     | _, _          => fail "expected 'check if', 'check all', or 'reject if'"
-  return { queries := ← lowerQueries qs, kind := kind }
+  let c : Check := { queries := ← lowerQueries qs, kind := kind }
+  checkValid c.validate
+  return c
 
 private def lowerPolicyClause (kw : StmtKw) (sub : String) (qs : Array RawRuleBody) : LowerM Policy := do
   let kind ← match kw, sub with
@@ -896,11 +925,13 @@ private def lowerPolicyClause (kw : StmtKw) (sub : String) (qs : Array RawRuleBo
     | .deny, "if"  => pure PolicyKind.deny
     | .allow, _ | .deny, _ => fail "expected 'if' in policy"
     | _, _         => fail "expected 'allow if' or 'deny if'"
-  return { queries := ← lowerQueries qs, kind := kind }
+  let p : Policy := { queries := ← lowerQueries qs, kind := kind }
+  checkValid p.validate
+  return p
 
 private def lowerProgram (allowPolicies : Bool) (prog : RawProgram) :
     LowerM (Array Scope × Array Fact × Array Rule × Array Check × Array Policy) := do
-  let scopes ← lowerScopes prog.scopes
+  let scopes ← lowerScopes prog.scopes (allowPrevious := !allowPolicies)
   let mut facts : Array Fact := #[]
   let mut rules : Array Rule := #[]
   let mut checks : Array Check := #[]
@@ -911,11 +942,15 @@ private def lowerProgram (allowPolicies : Bool) (prog : RawProgram) :
         let pred ← lowerPred true head
         if pred.terms.any (fun t => !t.isConstant) then
           fail "facts cannot contain variables"
-        facts := facts.push { predicate := pred }
+        let f : Fact := { predicate := pred }
+        checkValid f.validate
+        facts := facts.push f
     | .factOrRule head (some rb) =>
         let pred ← lowerPred true head
         let (body, exprs, rScopes) ← lowerRuleBody rb
-        rules := rules.push { head := pred, body := body, expressions := exprs, scopes := rScopes }
+        let r : Rule := { head := pred, body := body, expressions := exprs, scopes := rScopes }
+        checkValid r.validate
+        rules := rules.push r
     | .kwClause .check sub qs | .kwClause .reject sub qs =>
         let kw := match stmt with | .kwClause k _ _ => k | _ => .check
         checks := checks.push (← lowerCheckClause kw sub qs)
@@ -984,7 +1019,9 @@ def parseFact (input : String) (st : SymbolTable := .empty) (params : Params := 
     Except ParseError (Fact × SymbolTable) :=
   parseWithTag 0x01 input st params fun
     | .singleStmt (.factOrRule head none) => do
-        return { predicate := ← lowerPred false head }
+        let f : Fact := { predicate := ← lowerPred false head }
+        checkValid f.validate
+        return f
     | _ => fail "expected fact"
 
 /-- Parse a single Datalog rule (trailing `;` optional). -/
@@ -994,7 +1031,9 @@ def parseRule (input : String) (st : SymbolTable := .empty) (params : Params := 
     | .singleStmt (.factOrRule head (some rb)) => do
         let pred ← lowerPred true head
         let (body, exprs, scopes) ← lowerRuleBody rb
-        return { head := pred, body := body, expressions := exprs, scopes := scopes }
+        let r : Rule := { head := pred, body := body, expressions := exprs, scopes := scopes }
+        checkValid r.validate
+        return r
     | _ => fail "expected rule"
 
 /-- Parse a single check (`check if`, `check all`, or `reject if`; trailing `;` optional). -/

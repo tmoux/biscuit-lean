@@ -345,6 +345,8 @@ inductive ValidationError where
   | variableInFact
   | variableInSet
   | nestedSet
+  | arrayInSet
+  | heterogeneousSet
   | variableInCollection
   | duplicateMapKey
   | unboundHeadVariable (id : UInt32)
@@ -360,6 +362,10 @@ def Term.isVariable : Term → Bool
 
 def Term.isSet : Term → Bool
   | .set _ => true
+  | _ => false
+
+def Term.isArray : Term → Bool
+  | .array _ => true
   | _ => false
 
 mutual
@@ -396,9 +402,10 @@ where
   termination_by entries.size - i
 
 mutual
-  /-- Validate a term: sets forbid variables & nested sets; arrays & maps forbid variables and duplicate map keys. -/
+  /-- Validate a term: sets forbid variables, nested sets, arrays, and mixed types;
+      arrays & maps forbid variables and duplicate map keys. -/
   def Term.validate : Term → Except ValidationError Unit
-    | .set (.mk elems) => Term.validateSetElems elems
+    | .set (.mk elems) => Term.validateSetElems none elems
     | .array (.mk elems) => Term.validateCollectionElems elems
     | .map (.mk entries) =>
         if hasDuplicateMapKeys (.mk entries) then
@@ -408,15 +415,24 @@ mutual
     | _ => .ok ()
   termination_by t => sizeOf t
 
-  def Term.validateSetElems : List Term → Except ValidationError Unit
+  def Term.validateSetElems (expectedTag? : Option Nat) : List Term → Except ValidationError Unit
     | [] => .ok ()
     | x :: xs =>
         if x.isVariable then .error .variableInSet
         else if x.isSet then .error .nestedSet
+        else if x.isArray then .error .arrayInSet
         else if !x.isConstant then .error .variableInSet
-        else do
-          Term.validate x
-          Term.validateSetElems xs
+        else
+          let tag := x.tagRank
+          match expectedTag? with
+          | some expTag =>
+              if tag != expTag then .error .heterogeneousSet
+              else do
+                Term.validate x
+                Term.validateSetElems (some expTag) xs
+          | none => do
+              Term.validate x
+              Term.validateSetElems (some tag) xs
   termination_by l => sizeOf l
 
   def Term.validateCollectionElems : List Term → Except ValidationError Unit
@@ -551,7 +567,8 @@ def Fact.validate (f : Fact) : Except ValidationError Unit :=
 def Fact.isWellFormed (f : Fact) : Bool :=
   (Fact.validate f).isOk
 
-/-- Validate a `Rule`: well-formed terms, all head variables and expression free variables bound in `body`. -/
+/-- Validate a `Rule`: well-formed terms, all head variables and expression free variables bound in `body`.
+    (Closure parameter shadowing is checked at runtime per Eclipse Biscuit v3.3.) -/
 def Rule.validate (r : Rule) : Except ValidationError Unit := do
   r.head.validate
   r.body.forM Predicate.validate
@@ -562,7 +579,6 @@ def Rule.validate (r : Rule) : Except ValidationError Unit := do
     if !bodyVars.contains v then
       throw (.unboundHeadVariable v)
   for e in r.expressions do
-    Op.checkShadowingList bodyVars e.ops.toList
     for v in e.freeVariables do
       if !bodyVars.contains v then
         throw (.unboundExpressionVariable v)

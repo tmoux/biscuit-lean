@@ -148,42 +148,64 @@ private def escapeString (s : String) : String := Id.run do
     match c with
     | '\\' => out := out.push '\\' |>.push '\\'
     | '"'  => out := out.push '\\' |>.push '"'
+    | '\n' => out := out.push '\\' |>.push 'n'
     | _    => out := out.push c
   return String.ofList out.toList
 
-@[inline] private def readNat2 (bs : ByteArray) (i : Nat) : Nat :=
-  ((bs.get! i).toNat - 48) * 10 + ((bs.get! (i + 1)).toNat - 48)
+@[inline] private def isAsciiDigit (b : UInt8) : Bool :=
+  48 ≤ b && b ≤ 57
+
+@[inline] private def readNat2Checked (bs : ByteArray) (i stop : Nat) : Except String Nat :=
+  if i + 2 ≤ stop && i + 2 ≤ bs.size then
+    let b0 := bs.get! i
+    let b1 := bs.get! (i + 1)
+    if isAsciiDigit b0 && isAsciiDigit b1 then
+      .ok ((b0.toNat - 48) * 10 + (b1.toNat - 48))
+    else
+      .error "expected two ASCII digits in date literal"
+  else
+    .error "truncated date literal"
 
 def parseDateRange (bs : ByteArray) (start stop : Nat) : Except String UInt64 := do
-  let mut yEnd := start
+  if stop > bs.size || start + 20 > stop then
+    throw "truncated date literal"
   let mut year : Nat := 0
-  while yEnd < stop && (let b := bs.get! yEnd; 48 ≤ b && b ≤ 57) do
-    year := year * 10 + ((bs.get! yEnd).toNat - 48)
-    yEnd := yEnd + 1
-  let month := readNat2 bs (yEnd + 1)
-  let day := readNat2 bs (yEnd + 4)
-  let hour := readNat2 bs (yEnd + 7)
-  let minute := readNat2 bs (yEnd + 10)
-  let second := readNat2 bs (yEnd + 13)
+  for off in [0 : 4] do
+    let b := bs.get! (start + off)
+    if !isAsciiDigit b then
+      throw "expected 4-digit year in date literal"
+    year := year * 10 + (b.toNat - 48)
+  let yEnd := start + 4
+  if bs.get! yEnd != 45 || bs.get! (yEnd + 3) != 45 ||
+      (bs.get! (yEnd + 6) != 84 && bs.get! (yEnd + 6) != 116) ||
+      bs.get! (yEnd + 9) != 58 || bs.get! (yEnd + 12) != 58 then
+    throw "invalid RFC 3339 date separator"
+  let month ← readNat2Checked bs (yEnd + 1) stop
+  let day ← readNat2Checked bs (yEnd + 4) stop
+  let hour ← readNat2Checked bs (yEnd + 7) stop
+  let minute ← readNat2Checked bs (yEnd + 10) stop
+  let second ← readNat2Checked bs (yEnd + 13) stop
   let mut idx := yEnd + 15
   if idx < stop && bs.get! idx == 46 then
     idx := idx + 1
-    while idx < stop && (let b := bs.get! idx; 48 ≤ b && b ≤ 57) do
+    if idx >= stop || !isAsciiDigit (bs.get! idx) then
+      throw "expected fractional seconds digits in date literal"
+    while idx < stop && isAsciiDigit (bs.get! idx) do
       idx := idx + 1
   let tzOffsetSecs : Int ←
     if idx < stop then
       let b := bs.get! idx
-      if b == 90 || b == 122 then pure 0
-      else if b == 43 then
-        let oh := readNat2 bs (idx + 1)
-        let om := readNat2 bs (idx + 4)
+      if b == 90 || b == 122 then
+        if idx + 1 != stop then throw "unexpected trailing characters in date literal"
+        pure 0
+      else if b == 43 || b == 45 then
+        if idx + 6 != stop || bs.get! (idx + 3) != 58 then
+          throw "invalid timezone offset in date literal"
+        let oh ← readNat2Checked bs (idx + 1) stop
+        let om ← readNat2Checked bs (idx + 4) stop
         if oh > 23 || om > 59 then throw "invalid timezone offset in date literal"
-        pure ((oh * 3600 + om * 60 : Nat) : Int)
-      else if b == 45 then
-        let oh := readNat2 bs (idx + 1)
-        let om := readNat2 bs (idx + 4)
-        if oh > 23 || om > 59 then throw "invalid timezone offset in date literal"
-        pure (-((oh * 3600 + om * 60 : Nat) : Int))
+        let off : Int := ((oh * 3600 + om * 60 : Nat) : Int)
+        pure (if b == 43 then off else -off)
       else throw "expected 'Z' or timezone offset in date literal"
     else throw "expected 'Z' or timezone offset in date literal"
   let yInt : Int := (year : Int)
