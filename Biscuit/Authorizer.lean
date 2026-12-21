@@ -248,7 +248,7 @@ private def maxVer (a b : UInt32) : UInt32 := if a >= b then a else b
 
 mutual
   private def minVersionForTerm : Term → UInt32
-    | .null | .array _ | .map _ => 6
+    | .null => 6
     | .set (.mk elems) => minVersionForTermList elems
     | _ => 3
   termination_by t => sizeOf t
@@ -259,18 +259,16 @@ mutual
   termination_by l => sizeOf l
 end
 
-mutual
-  private def minVersionForOp : Op → UInt32
-    | .value t => minVersionForTerm t
-    | .unary .typeOf | .unary (.ffi _) => 6
-    | .unary _ => 3
-    | .binary .notEqual | .binary .bitwiseAnd | .binary .bitwiseOr | .binary .bitwiseXor => 4
-    | .binary .heterogeneousEqual | .binary .heterogeneousNotEqual => 5
-    | .binary .lazyAnd | .binary .lazyOr | .binary .all | .binary .any
-    | .binary .get | .binary .tryOr | .binary (.ffi _) => 6
-    | .binary _ => 3
-    | .closure _ _ => 6
-end
+private def minVersionForOp : Op → UInt32
+  | .value t => minVersionForTerm t
+  | .unary .typeOf | .unary (.ffi _) => 6
+  | .unary _ => 3
+  | .binary .notEqual | .binary .bitwiseAnd | .binary .bitwiseOr | .binary .bitwiseXor => 4
+  | .binary .heterogeneousEqual | .binary .heterogeneousNotEqual => 5
+  | .binary .lazyAnd | .binary .lazyOr | .binary .all | .binary .any
+  | .binary .tryOr | .binary (.ffi _) => 6
+  | .binary _ => 3
+  | .closure _ _ => 6
 
 private def minVersionForPredicate (p : Predicate) : UInt32 :=
   p.terms.foldl (init := 3) fun acc t => maxVer acc (minVersionForTerm t)
@@ -292,7 +290,6 @@ private def minVersionForCheck (c : Check) : UInt32 :=
 /-- Minimum Biscuit block version required by the features used in `blk`. -/
 def minVersionForBlock (isThirdParty : Bool) (blk : Protobuf.Block) : UInt32 :=
   let v : UInt32 := if isThirdParty then minThirdPartyBlockVersion else minBlockVersion
-  let v := if blk.scope.isEmpty then v else maxVer v 4
   let v := blk.facts.foldl (init := v) fun acc f => maxVer acc (minVersionForPredicate f.predicate)
   let v := blk.rules.foldl (init := v) fun acc r => maxVer acc (minVersionForRule r)
   blk.checks.foldl (init := v) fun acc c => maxVer acc (minVersionForCheck c)

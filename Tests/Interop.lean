@@ -313,6 +313,32 @@ private def testRustToLean (biscuitBin : String) (tmpDir : System.FilePath) (alg
     (Authorizer.empty.addToken tok >>= (·.addPoliciesBytes authFromPolsSnap.toPoliciesBytes)) (fmtAuthErr {})
   assertTrue s!"{tag} authorize via AuthorizerPolicies round-trip" (polRoundTrip.authorize == .allow 0)
 
+  -- Rust → Lean version-feature compatibility: biscuit-cli emits v3 for arrays/maps/nested-null/.get/block-scopes
+  -- and v4 for `!==`; verify Lean accepts and authorizes every such token.
+  let compatAuthFile := tmpDir / s!"rust_compat_v3_{algName alg}.dl"
+  IO.FS.writeFile compatAuthFile
+    ("trusting authority;\n" ++
+     "arr([1, 2]);\n" ++
+     "arr_null([null]);\n" ++
+     "mp({\"k\": 1});\n" ++
+     "mp_null({\"k\": null});\n" ++
+     "check if [1, 2].get(0) === 1;\n")
+  let compatTok0Path := tmpDir / s!"rust_compat0_{algName alg}.bc"
+  let _ ← runCliCaptureBytes biscuitBin
+    #["generate", "--raw", "--private-key", rootSkStr, compatAuthFile.toString]
+    compatTok0Path s!"{tag} compat v3 generate"
+  let compatTok1Path := tmpDir / s!"rust_compat1_{algName alg}.bc"
+  let compatBytes ← runCliCaptureBytes biscuitBin
+    #["attenuate", "--raw-input", "--raw-output", "--block",
+      "trusting previous; check if arr([1, 2]), [1] !== [2];",
+      compatTok0Path.toString]
+    compatTok1Path s!"{tag} compat v3/v4 attenuate"
+  let compatTok ← expectOk s!"{tag} lean parseToken(rust compat v3/v4)"
+    (parseToken suite rootKp.publicKey compatBytes) (fmtAuthErr {})
+  let compatAuth ← expectOk s!"{tag} lean authorize setup(rust compat v3/v4)"
+    (Authorizer.empty.addToken compatTok >>= (·.addCode "allow if arr([1, 2]), mp({\"k\": 1});")) (fmtAuthErr {})
+  assertTrue s!"{tag} lean authorize(rust compat v3/v4)" (compatAuth.authorize == .allow 0)
+
   -- Negative tamper / strip / transplant / sealed checks on Rust's token
   let wrongKp ← expectOk s!"{tag} wrong keygen" (← suite.keygen alg) (reprStr ·)
   match parseToken suite wrongKp.publicKey rustSealedBytes with
@@ -556,15 +582,18 @@ private def testRegressions : IO Unit := do
     (mutAuth2.queryCode "out($x) <- extra($x)") (fmtAuthErr mutAuth2.symbols)
   assertTrue "mutAuth2 query returned extra(42)" (qExtra.size == 1)
 
-  -- Converged snapshot at maxIterations == 1 re-evaluates without failing .tooManyIterations
+  -- Converged snapshot at exact iteration cap (2 iterations for 1 rule: pass 1 derives `b(1)`, pass 2 reaches fixpoint)
+  -- re-evaluates cleanly without re-running rules and failing `.tooManyIterations`.
   let tightAuth ← expectOk "tightAuth"
-    ((Authorizer.empty.withLimits { maxFacts := 100, maxIterations := 1, maxTimeMs := 1000, maxSteps := some 1000 })
-      |>.addCode "a(1); allow if a(1);") (fmtAuthErr {})
+    ((Authorizer.empty.withLimits { maxFacts := 100, maxIterations := 2, maxTimeMs := 1000, maxSteps := some 1000 })
+      |>.addCode "a(1); b($x) <- a($x); allow if b(1);") (fmtAuthErr {})
   let (tightDone, tightDec) := tightAuth.evaluate
   assertTrue "tightAuth allow(0)" (tightDec == .allow 0)
+  assertTrue "tightAuth reached exact iteration cap (2)" (tightDone.world.iterations == 2)
   let tightRestored ← expectOk "tightRestored"
     (Authorizer.fromSnapshotBytes tightDone.toSnapshotBytes) (fmtAuthErr {})
-  assertTrue "converged snapshot re-evaluates cleanly at maxIterations=1"
+  assertTrue "tightRestored marked worldConverged = true" tightRestored.worldConverged
+  assertTrue "converged snapshot re-evaluates cleanly at exact maxIterations=2"
     (tightRestored.authorize == .allow 0)
 
   -- 5. secp384r1 negative tamper, strip, transplant & block-0 external signature checks

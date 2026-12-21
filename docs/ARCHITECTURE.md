@@ -76,7 +76,7 @@ In `BiscuitProofs/Crypto/ChainSecurity.lean`, each algorithm instance maps to `V
    - Seal immutability (extending a sealed token reduces to EUF-CMA under $pk_n$).
    - v0/v1/external/seal payload domain separation and one-sided `blockPayloadV1` block-data injectivity.
 2. **`Format/` (`WirePrimitives`, `MessageRoundtrip`, `SymbolTableSoundness`, `CodecSoundness`)**:
-   - Proto2 scalar/tag/bytes round-trip, token/wire wrapper message round-trip (`PublicKey`, `ExternalSignature`, `Proof`, `SignedBlock`, `RawToken`, `ThirdPartyBlockContents`, `RunLimits`, `Origin`, `Empty`, `Scope`), `decodeBlock` self-delimitation (`decodeBlock_first_byte_ne_zero`, `decodeBlock_not_append_zero`), and third-party symbol-table isolation.
+   - Proto2 scalar/tag/bytes round-trip, token/wire wrapper message round-trip (`PublicKey`, `ExternalSignature`, `Proof`, `SignedBlock`, `RawToken`, `Scope`, `MapKey`, `OpUnary`, `OpBinary`, `ThirdPartyBlockContents`), `decodeBlock` self-delimitation (`decodeBlock_first_byte_ne_zero`, `decodeBlock_not_append_zero`), and third-party symbol-table isolation.
 3. **`Datalog/` (`Common`, `ExprSoundness`, `WorldIsolation`, `Monotonicity`, `SymbolInvariance`)**:
    - Expression determinism/termination/step-monotonicity, fixed-point provenance soundness, fact non-escalation (block $k \ge 1$ cannot derive facts with `Origin ⊆ {0, Authorizer}`), multi-block attenuation monotonicity, and `SymbolTable` append-only invariance (`authorizesScoped_symbolTable_eq`).
 4. **`EndToEnd.lean`**:
