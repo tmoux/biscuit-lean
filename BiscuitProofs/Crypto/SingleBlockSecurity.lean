@@ -394,7 +394,7 @@ theorem attenuation_non_stripping
     (S : DeterministicSuite unifSpec) (alg : Algorithm) (rootPk : PublicKey)
     (prefixTok : RawToken) (attData : ByteArray) (nextAlg : Algorithm)
     (attExtSig? : Option ExternalSignature)
-    (hSignFromSk : ∀ pk sk, S.publicOfSk alg sk = pk →
+    (hSignFromSk : ∀ pk sk, S.publicOfSk alg sk = some pk →
       ∀ msg σ, σ ∈ support ((S.algOf alg).sign pk sk msg) → S.verifyFn alg pk msg σ = true)
     (adv : AttenuationStripAdversary) :
     attenuationStripAdvantage S alg rootPk prefixTok attData nextAlg attExtSig? adv ≤
@@ -500,7 +500,6 @@ theorem attenuation_non_stripping
       | nextSecret sk' =>
           have hskMatch := hvalid.2.2.2
           rw [hpr, hlastKey] at hskMatch
-          have hpkOfSk : S.publicOfSk alg sk' = pk := by simpa using congrArg PublicKey.bytes hskMatch
           simp only [extract, hsz, ↓reduceIte, hpr, mem_support_bind_iff,
             support_pure, Set.mem_singleton_iff] at hForgeSupp
           obtain ⟨σ, hσ, heq⟩ := hForgeSupp
@@ -508,7 +507,7 @@ theorem attenuation_non_stripping
           have hne : honestMsg ≠ Payload.sealPayload ByteArray.empty ⟨alg, pk⟩ ByteArray.empty := by
             rw [hMsgDef]; exact (sealPayload_ne_blockPayloadV1 _ _ _ _ _ _ _ (Or.inl rfl)).symm
           have hnotQ := wasQueried_singleton_eq_false (σ := attSig) hne
-          have hv := hSignFromSk pk sk' hpkOfSk _ fSig hσ
+          have hv := hSignFromSk pk sk' hskMatch _ fSig hσ
           simp [g, hnotQ, hv]
   | inr hrepl =>
       obtain ⟨hge, hneOk⟩ := hrepl

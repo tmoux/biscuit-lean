@@ -33,12 +33,14 @@ def toSignatureAlg {ι : Type} {spec : OracleSpec ι}
 /-- Algorithm-indexed `VCVio.SignatureAlg` family with deterministic verification and
     public-key derivation, instantiating `Biscuit.Crypto.SignatureSuite`. -/
 structure DeterministicSuite {ι : Type} (spec : OracleSpec ι) where
-  algOf      : Algorithm → SignatureAlg (OracleComp spec) ByteArray ByteArray ByteArray ByteArray
-  publicOfSk : Algorithm → ByteArray → ByteArray
-  verifyFn   : Algorithm → ByteArray → ByteArray → ByteArray → Bool
-  verify_eq  : ∀ alg pk msg σ, (algOf alg).verify pk msg σ = pure (verifyFn alg pk msg σ)
-  keygen_pk  : ∀ alg kp, kp ∈ support (algOf alg).keygen → publicOfSk alg kp.2 = kp.1
-  sha256     : ByteArray → ByteArray := id
+  algOf         : Algorithm → SignatureAlg (OracleComp spec) ByteArray ByteArray ByteArray ByteArray
+  publicOfSk    : Algorithm → ByteArray → Option ByteArray
+  verifyFn      : Algorithm → ByteArray → ByteArray → ByteArray → Bool
+  verify_eq     : ∀ alg pk msg σ, (algOf alg).verify pk msg σ = pure (verifyFn alg pk msg σ)
+  keygen_pk     : ∀ alg kp, kp ∈ support (algOf alg).keygen → publicOfSk alg kp.2 = some kp.1
+  verify_pk_len : ∀ alg pk msg σ, verifyFn alg pk msg σ = true → pk.size = alg.publicKeySize
+  public_pk_len : ∀ alg sk pk, publicOfSk alg sk = some pk → pk.size = alg.publicKeySize
+  sha256        : ByteArray → ByteArray := id
 
 /-- Convert a `DeterministicSuite` into a `Biscuit.Crypto.SignatureSuite`. -/
 def DeterministicSuite.toSignatureSuite {ι : Type} {spec : OracleSpec ι}
@@ -46,10 +48,16 @@ def DeterministicSuite.toSignatureSuite {ι : Type} {spec : OracleSpec ι}
   keygen alg := do
     let (pk, sk) ← (S.algOf alg).keygen
     pure (.ok { publicKey := ⟨alg, pk⟩, secretKey := ⟨alg, sk⟩ })
-  publicFromSk sk := .ok ⟨sk.algorithm, S.publicOfSk sk.algorithm sk.bytes⟩
+  publicFromSk sk :=
+    match S.publicOfSk sk.algorithm sk.bytes with
+    | some pk => .ok ⟨sk.algorithm, pk⟩
+    | none    => .error (.invalidKeyFormat sk.algorithm "invalid secret key")
   sign sk msg := do
-    let sig ← (S.algOf sk.algorithm).sign (S.publicOfSk sk.algorithm sk.bytes) sk.bytes msg
-    pure (.ok sig)
+    match S.publicOfSk sk.algorithm sk.bytes with
+    | some pk =>
+        let sig ← (S.algOf sk.algorithm).sign pk sk.bytes msg
+        pure (.ok sig)
+    | none => pure (.error (.invalidKeyFormat sk.algorithm "invalid secret key"))
   verify pk msg sig := .ok (S.verifyFn pk.algorithm pk.bytes msg sig)
   sha256 := S.sha256
 
@@ -216,8 +224,7 @@ def ChainValid {ι : Type} {spec : OracleSpec ι} (S : DeterministicSuite spec)
         (Payload.externalPayloadV1 (blockAt tok i).block ps) ext.signature = true) ∧
   (match tok.proof with
    | .nextSecret skBytes =>
-       (⟨tok.lastBlock.nextKey.algorithm, S.publicOfSk tok.lastBlock.nextKey.algorithm skBytes⟩ : PublicKey) =
-         tok.lastBlock.nextKey
+       S.publicOfSk tok.lastBlock.nextKey.algorithm skBytes = some tok.lastBlock.nextKey.bytes
    | .finalSignature finalSig =>
        S.verifyFn tok.lastBlock.nextKey.algorithm tok.lastBlock.nextKey.bytes
          (Payload.sealPayload tok.lastBlock.block tok.lastBlock.nextKey tok.lastBlock.signature)
@@ -446,10 +453,17 @@ theorem verifyChain_ok_iff {ι : Type} {spec : OracleSpec ι}
                     · cases hpr : tok.proof with
                       | nextSecret skBytes =>
                           simp only [hpr] at hok ⊢
-                          split at hok
-                          · cases hok
-                          · rename_i hneq
-                            simpa [bne_iff_ne] using hneq
+                          cases hpub : S.publicOfSk tok.lastBlock.nextKey.algorithm skBytes with
+                          | none => simp [hpub] at hok
+                          | some derivedPk =>
+                              simp only [hpub] at hok
+                              split at hok
+                              · cases hok
+                              · rename_i hneq
+                                have heq : (⟨tok.lastBlock.nextKey.algorithm, derivedPk⟩ : PublicKey) =
+                                    tok.lastBlock.nextKey := by
+                                  simpa [bne_iff_ne] using hneq
+                                simpa using congrArg PublicKey.bytes heq
                       | finalSignature finalSig =>
                           simp only [hpr] at hok
                           split at hok
@@ -481,6 +495,31 @@ theorem verifyChain_ok_iff {ι : Type} {spec : OracleSpec ι}
                 obtain ⟨msg, hmsg, hv'⟩ := hB 0 (Nat.zero_le _)
                 rw [hauthPay, hp0] at hmsg; cases hmsg
                 exact absurd hv' hv0
+
+/-- Every public key produced by `S.algOf alg`'s keygen has wire length `alg.publicKeySize`. -/
+lemma DeterministicSuite.keygen_pk_size {ι : Type} {spec : OracleSpec ι}
+    (S : DeterministicSuite spec) (alg : Algorithm) {pk sk : ByteArray}
+    (hkp : (pk, sk) ∈ support (S.algOf alg).keygen) :
+    pk.size = alg.publicKeySize :=
+  S.public_pk_len alg sk pk (S.keygen_pk alg (pk, sk) hkp)
+
+/-- Any chain satisfying `ChainValid` has a valid-length `authority.nextKey`. -/
+lemma ChainValid.authority_nextKey_size {ι : Type} {spec : OracleSpec ι}
+    {S : DeterministicSuite spec} {rootPk : PublicKey} {tok : RawToken} {allowSealed : Bool}
+    (h : ChainValid S rootPk tok allowSealed) :
+    tok.authority.nextKey.bytes.size = tok.authority.nextKey.algorithm.publicKeySize := by
+  by_cases hsz : tok.blocks.size = 0
+  · have hlast : tok.lastBlock = tok.authority := by
+      rw [lastBlock_eq_blockAt, hsz]; rfl
+    have hpr := h.2.2.2
+    rw [hlast] at hpr
+    cases htp : tok.proof with
+    | nextSecret skBytes =>
+        rw [htp] at hpr; exact S.public_pk_len _ skBytes _ hpr
+    | finalSignature finalSig =>
+        rw [htp] at hpr; exact S.verify_pk_len _ _ _ _ hpr
+  · obtain ⟨msg, _, hv⟩ := h.2.1 1 (by omega)
+    exact S.verify_pk_len _ _ msg _ hv
 
 /-! ## 4. Chain Completeness from `SignatureAlg.PerfectlyComplete` -/
 
@@ -568,7 +607,7 @@ private lemma push_preserves_chainValid {ι : Type} {spec : OracleSpec ι}
     (hNewExt : ∀ ext, newBlk.externalSignature = some ext →
       S.verifyFn ext.publicKey.algorithm ext.publicKey.bytes
         (Payload.externalPayloadV1 newBlk.block tok.lastBlock.signature) ext.signature = true)
-    (hNewSk : (⟨newBlk.nextKey.algorithm, S.publicOfSk newBlk.nextKey.algorithm nextSk⟩ : PublicKey) = newBlk.nextKey) :
+    (hNewSk : S.publicOfSk newBlk.nextKey.algorithm nextSk = some newBlk.nextKey.bytes) :
     ChainValid S rootPk { tok with blocks := tok.blocks.push newBlk, proof := .nextSecret nextSk } true := by
   obtain ⟨⟨_, hAuthExt⟩, hB, hE, _⟩ := hValid
   let tok' : RawToken := { tok with blocks := tok.blocks.push newBlk, proof := .nextSecret nextSk }
@@ -609,8 +648,7 @@ private lemma push_preserves_chainValid {ι : Type} {spec : OracleSpec ι}
       subst heq; rw [hblk_new] at hext ⊢
       refine ⟨tok.lastBlock.signature, ?_, hNewExt ext hext⟩
       rw [prevSigAt_succ, hblk_old _ (Nat.le_refl _), ← lastBlock_eq_blockAt]
-  · change (⟨tok'.lastBlock.nextKey.algorithm, S.publicOfSk tok'.lastBlock.nextKey.algorithm nextSk⟩ : PublicKey) =
-      tok'.lastBlock.nextKey
+  · change S.publicOfSk tok'.lastBlock.nextKey.algorithm nextSk = some tok'.lastBlock.nextKey.bytes
     rw [hlast_new]
     exact hNewSk
 
@@ -626,8 +664,8 @@ private lemma createAuthority_honest
     (hres : res ∈ support (createAuthority S.toSignatureSuite ⟨rootAlg, rootSkBytes⟩ authData nextAlg authVer)) :
     ∃ tok, res = .ok tok ∧ HonestUnsealed S ⟨rootAlg, rootPkBytes⟩ tok := by
   unfold createAuthority at hres
-  simp only [DeterministicSuite.toSignatureSuite, ExceptT.run_bind, ExceptT.run_pure,
-    ExceptT.run_mk, bind_assoc, pure_bind] at hres
+  simp only [DeterministicSuite.toSignatureSuite, S.keygen_pk rootAlg _ hroot,
+    ExceptT.run_bind, ExceptT.run_pure, ExceptT.run_mk, bind_assoc, pure_bind] at hres
   rw [mem_support_bind_iff] at hres
   obtain ⟨⟨nextPk, nextSk⟩, hnext, hres⟩ := hres
   have hpay : ∃ msg, Payload.blockPayload authVer authData ⟨nextAlg, nextPk⟩ none none = .ok msg := by
@@ -638,7 +676,6 @@ private lemma createAuthority_honest
   obtain ⟨sig, hsig, hres⟩ := hres
   simp only [support_pure, Set.mem_singleton_iff] at hres
   subst hres
-  rw [S.keygen_pk rootAlg _ hroot] at hsig
   have hv := verifyFn_eq_true_of_perfectlyComplete S rootAlg (hComp rootAlg) hroot msg hsig
   refine ⟨_, rfl, ⟨⟨Or.inl rfl, rfl⟩, fun i hi => ?_, fun i hi1 hi2 => by simp at hi2; omega, ?_⟩,
     hNonEmpty _ _ _ _ _ hsig, nextSk, rfl, hnext⟩
@@ -662,8 +699,9 @@ private lemma appendSignedBlock_honest
     ∃ tok', res = .ok tok' ∧ HonestUnsealed S rootPk tok' := by
   obtain ⟨hValid, _, skLast, hproof, hkpLast⟩ := htok
   unfold appendSignedBlock at hres
-  simp only [hproof, DeterministicSuite.toSignatureSuite, ExceptT.run_bind, ExceptT.run_pure,
-    ExceptT.run_mk, bind_assoc, pure_bind] at hres
+  simp only [hproof, DeterministicSuite.toSignatureSuite,
+    S.keygen_pk tok.lastBlock.nextKey.algorithm _ hkpLast,
+    ExceptT.run_bind, ExceptT.run_pure, ExceptT.run_mk, bind_assoc, pure_bind] at hres
   rw [mem_support_bind_iff] at hres
   obtain ⟨⟨nextPk, nextSk⟩, hnext, hres⟩ := hres
   have hpay : ∃ msg, Payload.blockPayload sigVer blockData ⟨nextAlg, nextPk⟩
@@ -679,7 +717,6 @@ private lemma appendSignedBlock_honest
   obtain ⟨sig, hsig, hres⟩ := hres
   simp only [support_pure, Set.mem_singleton_iff] at hres
   subst hres
-  rw [S.keygen_pk tok.lastBlock.nextKey.algorithm _ hkpLast] at hsig
   have hv := verifyFn_eq_true_of_perfectlyComplete S tok.lastBlock.nextKey.algorithm
     (hComp tok.lastBlock.nextKey.algorithm) hkpLast msg hsig
   let newBlk : SignedBlock := {
@@ -714,7 +751,7 @@ private lemma applyChainOp_honest
       simp only [applyChainOp] at hres
       rw [mem_support_bind_iff] at hres
       obtain ⟨⟨extPk, extSk⟩, hextKp, hres⟩ := hres
-      have hextPkEq : S.publicOfSk extAlg extSk = extPk := S.keygen_pk extAlg _ hextKp
+      have hextPkEq : S.publicOfSk extAlg extSk = some extPk := S.keygen_pk extAlg _ hextKp
       simp only [createThirdPartyBlock, appendThirdPartyBlock,
         hreq, hnotSealed, hneSig, hextPkEq, Bool.false_eq_true, ↓reduceIte,
         DeterministicSuite.toSignatureSuite, ExceptT.run_bind, ExceptT.run_pure,
@@ -758,13 +795,13 @@ private lemma seal_honest
     ∃ tok', res = .ok tok' ∧ ChainValid S rootPk tok' true := by
   obtain ⟨⟨⟨_, hAuthExt⟩, hB, hE, _⟩, _, skLast, hproof, hkpLast⟩ := htok
   unfold Biscuit.Crypto.seal at hres
-  simp only [hproof, DeterministicSuite.toSignatureSuite, ExceptT.run_bind, ExceptT.run_pure,
-    ExceptT.run_mk, bind_assoc, pure_bind] at hres
+  simp only [hproof, DeterministicSuite.toSignatureSuite,
+    S.keygen_pk tok.lastBlock.nextKey.algorithm _ hkpLast,
+    ExceptT.run_bind, ExceptT.run_pure, ExceptT.run_mk, bind_assoc, pure_bind] at hres
   rw [mem_support_bind_iff] at hres
   obtain ⟨finalSig, hsig, hres⟩ := hres
   simp only [support_pure, Set.mem_singleton_iff] at hres
   subst hres
-  rw [S.keygen_pk tok.lastBlock.nextKey.algorithm _ hkpLast] at hsig
   have hv := verifyFn_eq_true_of_perfectlyComplete S tok.lastBlock.nextKey.algorithm
     (hComp tok.lastBlock.nextKey.algorithm) hkpLast _ hsig
   exact ⟨_, rfl, ⟨Or.inl rfl, hAuthExt⟩, hB, hE, hv⟩

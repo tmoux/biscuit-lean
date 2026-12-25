@@ -356,7 +356,7 @@ private theorem buildChainPrefix_pair_nonempty (S : DeterministicSuite unifSpec)
 theorem chain_euf_cma_unforgeable
     (S : DeterministicSuite unifSpec) (alg : Algorithm) (L : ℕ)
     (blockDatas : Fin (L + 1) → ByteArray)
-    (hSignFromSk : ∀ pk sk, S.publicOfSk alg sk = pk →
+    (hSignFromSk : ∀ pk sk, S.publicOfSk alg sk = some pk →
       ∀ msg σ, σ ∈ support ((S.algOf alg).sign pk sk msg) → S.verifyFn alg pk msg σ = true)
     (adv : ChainForgeAdversary) :
     chainForgeAdvantage S alg L blockDatas adv ≤
@@ -503,7 +503,7 @@ theorem chain_euf_cma_unforgeable
         | nextSecret sk' =>
             have hpkEq := hvalid.2.2.2
             rw [hpr, hlastKey] at hpkEq
-            simp only [pk_g, PublicKey.mk.injEq] at hpkEq
+            simp only [pk_g] at hpkEq
             simp only [extractChainForgery, hnotLe, ↓reduceIte, hpr, mem_support_bind_iff,
               support_pure, Set.mem_singleton_iff] at hforgeSupp
             rcases hforgeSupp with ⟨σ, hσ, rfl⟩
@@ -513,7 +513,7 @@ theorem chain_euf_cma_unforgeable
               cases heq
               exact buildChainPrefix_pair_nonempty S alg L blockDatas keys L (Nat.le_refl L) ht' pairs' hbc g
             have hnotQ := wasQueried_singleton_eq_false (σ := (pairs g).2) hpairNe
-            have hver' := hSignFromSk (keys g.castSucc).1 sk' hpkEq.2 ByteArray.empty σ hσ
+            have hver' := hSignFromSk (keys g.castSucc).1 sk' hpkEq ByteArray.empty σ hσ
             simp [redCheck, hnotQ, hver']
   -- Step 3: Finite union bound over `g : Fin (L + 1)` and cancel `(L + 1)`
   have hUnion :

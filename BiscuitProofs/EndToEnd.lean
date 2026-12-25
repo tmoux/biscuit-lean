@@ -18,7 +18,7 @@ Composes all formal proof layers directly over `Biscuit.parseToken → Authorize
    `biscuit_end_to_end_attenuation_monotonicity`.
 4. **Composed End-to-End Authorization Unforgeability**:
    `biscuit_end_to_end_authorization_unforgeable` — genuinely composes Protobuf decoding
-   (`CodecSoundness`), v0/v1 payload domain separation & one-sided injectivity
+   (`CodecSoundness`), v0/v1 payload domain separation & unconditional block-0 injectivity
    (`PayloadInjectivity`), `VCVio` EUF-CMA chain unforgeability (`ChainSecurity`),
    multi-block Datalog attenuation monotonicity (`Monotonicity`), and `SymbolTable` extension
    invariance (`SymbolInvariance`) into a single security bound over serialized wire bytes.
@@ -348,7 +348,7 @@ theorem biscuit_raw_bytes_non_stripping
     (S : DeterministicSuite unifSpec) (alg : Algorithm) (rootPk : PublicKey)
     (prefixTok : RawToken) (attData : ByteArray) (nextAlg : Algorithm)
     (attExtSig? : Option ExternalSignature) (limits : DecodeLimits)
-    (hSignFromSk : ∀ pk sk, S.publicOfSk alg sk = pk →
+    (hSignFromSk : ∀ pk sk, S.publicOfSk alg sk = some pk →
       ∀ msg σ, σ ∈ support ((S.algOf alg).sign pk sk msg) → S.verifyFn alg pk msg σ = true)
     (adv : RawBytesAttenuationStripAdversary) :
     rawBytesAttStripAdvantage S alg rootPk prefixTok attData nextAlg attExtSig? limits adv ≤
@@ -417,7 +417,7 @@ noncomputable def rawBytesChainForgeAdvantage (S : DeterministicSuite unifSpec) 
 theorem biscuit_raw_bytes_unforgeable
     (S : DeterministicSuite unifSpec) (alg : Algorithm) (L : ℕ)
     (blockDatas : Fin (L + 1) → ByteArray) (limits : DecodeLimits)
-    (hSignFromSk : ∀ pk sk, S.publicOfSk alg sk = pk →
+    (hSignFromSk : ∀ pk sk, S.publicOfSk alg sk = some pk →
       ∀ msg σ, σ ∈ support ((S.algOf alg).sign pk sk msg) → S.verifyFn alg pk msg σ = true)
     (adv : RawBytesChainForgeAdversary) :
     rawBytesChainForgeAdvantage S alg L blockDatas limits adv ≤
@@ -1040,16 +1040,16 @@ private theorem addFacts_worldSymsOk (st : SymbolTable) (w : World) (orig : Orig
           exact canonicalizeFact_symsOk st f (hl f (List.mem_cons_self ..))
 
 /-- Deterministic composition lemma: if any token `tok'` parsed from raw wire bytes has the same
-    block-0 signed payload as the honest v1 authority block `authData` (which decodes to `authBlk`
-    and is `\0ALGORITHM`-free), and `auth0` allows `tok'` with `idx`, then `authHonest` (loaded
-    with just `authBlk`) ALREADY allows with `idx`. -/
+    block-0 signed payload as the honest v1 authority block `authData` (which decodes to `authBlk`,
+    with a valid-length honest `nextPkHonest`), and `auth0` allows `tok'` with `idx`, then
+    `authHonest` (loaded with just `authBlk`) ALREADY allows with `idx`. -/
 theorem parseToken_same_authority_implies_honest_allow {ι : Type} {spec : OracleSpec ι}
     (S : DeterministicSuite spec) (rootPk nextPkHonest : PublicKey)
     (authData : ByteArray) (authBlk : Protobuf.Block)
     (auth0 authHonest : Authorizer) (allowSealed : Bool) (decodeLimits : DecodeLimits)
     (bytes' : ByteArray) (tok' : Token) (auth' : Authorizer) (idx : Nat)
     (hdecAuth : decodeBlock authData decodeLimits = .ok authBlk)
-    (hnoAlg : NoSublist (tagPrefixList "ALGORITHM") authData.data.toList)
+    (hnextPk : nextPkHonest.bytes.size = nextPkHonest.algorithm.publicKeySize)
     (hloadHonest : loadAuthorityBlock auth0 authBlk = .ok authHonest)
     (hcap : StepCapOk auth0.limits.maxSteps 0)
     (hscoped : AuthorizerAuthorityScoped authHonest)
@@ -1085,9 +1085,7 @@ theorem parseToken_same_authority_implies_honest_allow {ι : Type} {spec : Oracl
               UInt32.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hv)
             simp only [hv1, Option.isNone_none, Option.isSome_none, Bool.and_false,
               Bool.false_eq_true, ↓reduceIte, Except.ok.injEq] at hmsg0
-            exact blockPayloadV1_injective_blockData hnoAlg
-              (decodeBlock_not_append_zero authData tok'.raw.authority.block decodeLimits decodeLimits authBlk blk0 hdecAuth hdec0)
-              hmsg0
+            exact (blockPayloadV1_auth_injective hvalid.authority_nextKey_size hnextPk hmsg0).1
         | succ m =>
             simp only [Option.isNone_none, Option.isSome_none, Bool.and_false,
               Bool.false_eq_true, ↓reduceIte] at hmsg0
@@ -1263,7 +1261,7 @@ noncomputable def rawBytesAuthEscalationAdvantage (S : DeterministicSuite unifSp
     (rawBytesAuthEscalationExperiment S alg authData auth0 allowSealed decodeLimits adv) {true}
 
 /-- **End-to-End Authorization Unforgeability**:
-    Given an honest v1 authority block `authData` (decoding to `authBlk` without `\0ALGORITHM`)
+    Given an honest v1 authority block `authData` (decoding to `authBlk`)
     that `auth0` denies (`∀ idx, authHonest.authorize ≠ .allow idx`), NO adversary handed the
     serialized wire bytes of the unsealed honest token (including its ephemeral attenuation key
     `sk₁`) can produce raw wire bytes that pass `Biscuit.parseToken → Authorizer.addToken →
@@ -1271,8 +1269,8 @@ noncomputable def rawBytesAuthEscalationAdvantage (S : DeterministicSuite unifSp
     EUF-CMA advantage of `chainReduction` against `S.algOf alg`.
 
     Every proof pillar is non-trivially composed along a single chain of implications:
-    `parseToken` → `CodecSoundness` (`decodeBlock_first_byte_ne_zero`, `decodeBlock_not_append_zero`)
-    → `PayloadInjectivity` (`blockPayloadV0_ne_blockPayloadV1`, `blockPayloadV1_injective_blockData`)
+    `parseToken` → `CodecSoundness` (`decodeBlock_first_byte_ne_zero`)
+    → `PayloadInjectivity` (`blockPayloadV0_ne_blockPayloadV1`, `blockPayloadV1_auth_injective`)
     → `Monotonicity` (`attenuation_monotonicity_multi`)
     → `SymbolInvariance` (`authorizesScoped_symbolTable_eq`)
     → `ChainSecurity` (`biscuit_raw_bytes_unforgeable`, tight 1× EUF-CMA bound). -/
@@ -1281,14 +1279,13 @@ theorem biscuit_end_to_end_authorization_unforgeable
     (authData : ByteArray) (authBlk : Protobuf.Block)
     (auth0 authHonest : Authorizer) (allowSealed : Bool) (decodeLimits : DecodeLimits)
     (hdecAuth : decodeBlock authData decodeLimits = .ok authBlk)
-    (hnoAlg : NoSublist (tagPrefixList "ALGORITHM") authData.data.toList)
     (hloadHonest : loadAuthorityBlock auth0 authBlk = .ok authHonest)
     (hcap : StepCapOk auth0.limits.maxSteps 0)
     (hscoped : AuthorizerAuthorityScoped authHonest)
     (hsyms : AuthorizerSymsResolved authHonest)
     (hffi : FfiSymsOk authHonest.symbols auth0.ffi)
     (hdeny : ∀ idx, authHonest.authorize ≠ .allow idx)
-    (hSignFromSk : ∀ pk sk, S.publicOfSk alg sk = pk →
+    (hSignFromSk : ∀ pk sk, S.publicOfSk alg sk = some pk →
       ∀ msg σ, σ ∈ support ((S.algOf alg).sign pk sk msg) → S.verifyFn alg pk msg σ = true)
     (adv : RawBytesChainForgeAdversary) :
     rawBytesAuthEscalationAdvantage S alg authData auth0 allowSealed decodeLimits adv ≤
@@ -1323,15 +1320,16 @@ theorem biscuit_end_to_end_authorization_unforgeable
     have hverTrue : verifyChain S.toSignatureSuite rootPk tok'.raw true = .ok () :=
       (verifyChain_ok_iff S rootPk tok'.raw true).mpr hvalidTrue
     obtain ⟨msg0, hmsg0, _⟩ := hvalid.2.1 0 (Nat.zero_le _)
-    have hpair0 : (pairs ⟨0, by omega⟩).1 =
-        blockPayloadV1 authData ⟨alg, (keys ⟨1, by omega⟩).1⟩ none none := by
+    have ⟨hkeysSupp, hpair0⟩ : keys ∈ support (sampleKeyVec 2 (S.algOf alg).keygen) ∧
+        (pairs ⟨0, by omega⟩).1 =
+          blockPayloadV1 authData ⟨alg, (keys ⟨1, by omega⟩).1⟩ none none := by
       unfold joint at hsupp
       simp only [mem_support_bind_iff, support_pure, Set.mem_singleton_iff] at hsupp
-      rcases hsupp with ⟨keys', _, ⟨tok0, pairs0⟩, hbc, bytes0, _, heq⟩
+      rcases hsupp with ⟨keys', hk', ⟨tok0, pairs0⟩, hbc, bytes0, _, heq⟩
       cases heq
       simp only [buildChainPrefix, mem_support_bind_iff, support_pure, Set.mem_singleton_iff] at hbc
       rcases hbc with ⟨sig0, _, heq2⟩
-      cases heq2; rfl
+      cases heq2; exact ⟨hk', rfl⟩
     by_cases hne : msg0 ≠ (pairs ⟨0, by omega⟩).1
     · -- Case A: Forged authority payload differs from honest payload → block-0 EUF-CMA forgery
       dsimp only [rawBytesChainForgeWin]
@@ -1340,13 +1338,19 @@ theorem biscuit_end_to_end_authorization_unforgeable
       rw [chainForgeAt, decide_eq_true_eq]
       exact ⟨hverTrue, Or.inl ⟨Nat.zero_le _, rfl, msg0, hmsg0, hne⟩⟩
     · -- Case B: Same authority payload → deterministic pipeline implies `authHonest` allows → contradiction
+      have hnextPk : (⟨alg, (keys ⟨1, by omega⟩).1⟩ : PublicKey).bytes.size =
+          (⟨alg, (keys ⟨1, by omega⟩).1⟩ : PublicKey).algorithm.publicKeySize := by
+        simp only [sampleKeyVec, mem_support_bind_iff, support_pure, Set.mem_singleton_iff] at hkeysSupp
+        rcases hkeysSupp with ⟨k0, _, g1, ⟨k1, hk1, g2, _, hg1⟩, heq⟩
+        subst heq; subst hg1
+        exact S.keygen_pk_size alg hk1
       have hmsgEq : blockPayloadAt tok'.raw 0 =
           .ok (blockPayloadV1 authData ⟨alg, (keys ⟨1, by omega⟩).1⟩ none none) := by
         rw [hmsg0, not_ne_iff.mp hne, hpair0]
       exact absurd
         (parseToken_same_authority_implies_honest_allow S rootPk ⟨alg, (keys ⟨1, by omega⟩).1⟩
           authData authBlk auth0 authHonest allowSealed decodeLimits bytes' tok' auth' idx
-          hdecAuth hnoAlg hloadHonest hcap hscoped hsyms hffi hparse hmsgEq hadd hallow)
+          hdecAuth hnextPk hloadHonest hcap hscoped hsyms hffi hparse hmsgEq hadd hallow)
         (hdeny idx)
   have hchain := biscuit_raw_bytes_unforgeable S alg 0 (fun _ => authData) decodeLimits hSignFromSk adv
   simp only [Nat.cast_zero, zero_add, one_mul] at hchain

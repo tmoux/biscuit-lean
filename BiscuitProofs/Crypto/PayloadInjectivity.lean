@@ -320,6 +320,97 @@ theorem blockPayloadV1_injective_blockData {d₁ d₂ : ByteArray} {pk₁ pk₂ 
         _ = d₂.data.toList ++ 0 :: d₁.data.toList.drop (d₂.data.toList.length + 1) := by
               simp [List.append_assoc])
 
+private theorem authSuf_reverse_getElem? (pk : PublicKey) {k : Nat}
+    (hpk : pk.bytes.size = pk.algorithm.publicKeySize)
+    (hge : pk.algorithm.publicKeySize ≤ k) :
+    (tagAlgorithm.data.toList ++ pk.algorithm.toLeBytes.data.toList ++
+      tagNextKey.data.toList ++ pk.bytes.data.toList).reverse[k]? =
+    (tagAlgorithm.data.toList ++ pk.algorithm.toLeBytes.data.toList ++
+      tagNextKey.data.toList).reverse[k - pk.algorithm.publicKeySize]? := by
+  rw [List.reverse_append]
+  have hlen : pk.bytes.data.toList.reverse.length = pk.algorithm.publicKeySize := by
+    rw [List.length_reverse]; exact hpk
+  rw [List.getElem?_append_right (by omega), hlen]
+
+/-- Unconditional injectivity of block-0 (authority) v1 payloads for valid-length public keys,
+    requiring no delimiter-freeness hypothesis on `blockData`. -/
+theorem blockPayloadV1_auth_injective {d₁ d₂ : ByteArray} {pk₁ pk₂ : PublicKey}
+    (hpk₁ : pk₁.bytes.size = pk₁.algorithm.publicKeySize)
+    (hpk₂ : pk₂.bytes.size = pk₂.algorithm.publicKeySize)
+    (h : blockPayloadV1 d₁ pk₁ none none = blockPayloadV1 d₂ pk₂ none none) :
+    d₁ = d₂ ∧ pk₁ = pk₂ := by
+  let pfx : Algorithm → List UInt8 := fun a =>
+    tagAlgorithm.data.toList ++ a.toLeBytes.data.toList ++ tagNextKey.data.toList
+  let suf : PublicKey → List UInt8 := fun pk => pfx pk.algorithm ++ pk.bytes.data.toList
+  have hpfx_len : ∀ a : Algorithm, (pfx a).length = 24 := by
+    intro a; cases a <;> decide
+  have hsuf_len : ∀ pk : PublicKey, pk.bytes.size = pk.algorithm.publicKeySize →
+      (suf pk).length = 24 + pk.algorithm.publicKeySize := by
+    intro pk hp
+    show (pfx pk.algorithm ++ pk.bytes.data.toList).length = _
+    rw [List.length_append, hpfx_len]
+    exact congrArg (24 + ·) hp
+  have hdecomp : ∀ d pk, (blockPayloadV1 d pk none none).data.toList =
+      tagBlock.data.toList ++ tagVersion.data.toList ++ (u32ToLeBytes 1).data.toList ++
+      tagPayload.data.toList ++ (d.data.toList ++ suf pk) := by
+    intro d pk; unfold blockPayloadV1; simp [suf, pfx, List.append_assoc]
+  have hl := congrArg (fun b => b.data.toList) h
+  rw [hdecomp, hdecomp] at hl
+  simp only [List.append_assoc, List.append_cancel_left_eq] at hl
+  have hrev : (suf pk₁).reverse ++ d₁.data.toList.reverse =
+      (suf pk₂).reverse ++ d₂.data.toList.reverse := by
+    simpa only [List.reverse_append] using congrArg List.reverse
+      (by simpa [List.append_assoc] using hl : d₁.data.toList ++ suf pk₁ = d₂.data.toList ++ suf pk₂)
+  have hidx : ∀ k, pk₁.algorithm.publicKeySize ≤ k → k < 24 + pk₁.algorithm.publicKeySize →
+      pk₂.algorithm.publicKeySize ≤ k → k < 24 + pk₂.algorithm.publicKeySize →
+      (pfx pk₁.algorithm).reverse[k - pk₁.algorithm.publicKeySize]? =
+      (pfx pk₂.algorithm).reverse[k - pk₂.algorithm.publicKeySize]? := by
+    intro k hge₁ hlt₁ hge₂ hlt₂
+    have hk := congrArg (·[k]?) hrev
+    have h1 := List.getElem?_append_left (l₁ := (suf pk₁).reverse) (l₂ := d₁.data.toList.reverse)
+      (by rw [List.length_reverse, hsuf_len pk₁ hpk₁]; exact hlt₁)
+    have h2 := List.getElem?_append_left (l₁ := (suf pk₂).reverse) (l₂ := d₂.data.toList.reverse)
+      (by rw [List.length_reverse, hsuf_len pk₂ hpk₂]; exact hlt₂)
+    rw [h1, h2] at hk
+    dsimp only [suf, pfx] at hk ⊢
+    rw [authSuf_reverse_getElem? pk₁ hpk₁ hge₁, authSuf_reverse_getElem? pk₂ hpk₂ hge₂] at hk
+    exact hk
+  have halg : pk₁.algorithm = pk₂.algorithm := by
+    cases ha₁ : pk₁.algorithm <;> cases ha₂ : pk₂.algorithm
+    · rfl
+    · have hm := hidx 40 (by simp [ha₁, Algorithm.publicKeySize]) (by simp [ha₁, Algorithm.publicKeySize])
+        (by simp [ha₂, Algorithm.publicKeySize]) (by simp [ha₂, Algorithm.publicKeySize])
+      rw [ha₁, ha₂] at hm; exact absurd hm (by decide)
+    · have hm := hidx 55 (by simp [ha₁, Algorithm.publicKeySize]) (by simp [ha₁, Algorithm.publicKeySize])
+        (by simp [ha₂, Algorithm.publicKeySize]) (by simp [ha₂, Algorithm.publicKeySize])
+      rw [ha₁, ha₂] at hm; exact absurd hm (by decide)
+    · have hm := hidx 40 (by simp [ha₁, Algorithm.publicKeySize]) (by simp [ha₁, Algorithm.publicKeySize])
+        (by simp [ha₂, Algorithm.publicKeySize]) (by simp [ha₂, Algorithm.publicKeySize])
+      rw [ha₁, ha₂] at hm; exact absurd hm (by decide)
+    · rfl
+    · have hm := hidx 56 (by simp [ha₁, Algorithm.publicKeySize]) (by simp [ha₁, Algorithm.publicKeySize])
+        (by simp [ha₂, Algorithm.publicKeySize]) (by simp [ha₂, Algorithm.publicKeySize])
+      rw [ha₁, ha₂] at hm; exact absurd hm (by decide)
+    · have hm := hidx 55 (by simp [ha₁, Algorithm.publicKeySize]) (by simp [ha₁, Algorithm.publicKeySize])
+        (by simp [ha₂, Algorithm.publicKeySize]) (by simp [ha₂, Algorithm.publicKeySize])
+      rw [ha₁, ha₂] at hm; exact absurd hm (by decide)
+    · have hm := hidx 56 (by simp [ha₁, Algorithm.publicKeySize]) (by simp [ha₁, Algorithm.publicKeySize])
+        (by simp [ha₂, Algorithm.publicKeySize]) (by simp [ha₂, Algorithm.publicKeySize])
+      rw [ha₁, ha₂] at hm; exact absurd hm (by decide)
+    · rfl
+  have hlenEq : (suf pk₁).reverse.length = (suf pk₂).reverse.length := by
+    rw [List.length_reverse, List.length_reverse, hsuf_len pk₁ hpk₁, hsuf_len pk₂ hpk₂, halg]
+  obtain ⟨hsufRev, hdRev⟩ := List.append_inj hrev hlenEq
+  have hd : d₁.data.toList = d₂.data.toList := by
+    simpa only [List.reverse_reverse] using congrArg List.reverse hdRev
+  have hsuf : pfx pk₁.algorithm ++ pk₁.bytes.data.toList = pfx pk₂.algorithm ++ pk₂.bytes.data.toList := by
+    simpa only [List.reverse_reverse] using congrArg List.reverse hsufRev
+  rw [halg] at hsuf
+  have hpkBytes : pk₁.bytes.data.toList = pk₂.bytes.data.toList := List.append_cancel_left hsuf
+  refine ⟨byteArray_ext_toList hd, ?_⟩
+  cases pk₁; cases pk₂; simp only at halg hpkBytes; subst halg
+  exact congrArg _ (byteArray_ext_toList hpkBytes)
+
 /-- Full injectivity and 3-way disjointness (authority vs attenuation vs external-sig) of
     `blockPayloadV1` for valid-length public keys and delimiter-free block data / prev-sigs. -/
 theorem blockPayloadV1_injective {d₁ d₂ : ByteArray} {pk₁ pk₂ : PublicKey}
