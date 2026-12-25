@@ -40,6 +40,7 @@ structure DeterministicSuite {ι : Type} (spec : OracleSpec ι) where
   keygen_pk     : ∀ alg kp, kp ∈ support (algOf alg).keygen → publicOfSk alg kp.2 = some kp.1
   verify_pk_len : ∀ alg pk msg σ, verifyFn alg pk msg σ = true → pk.size = alg.publicKeySize
   public_pk_len : ∀ alg sk pk, publicOfSk alg sk = some pk → pk.size = alg.publicKeySize
+  verify_sig_valid : ∀ alg pk msg σ, verifyFn alg pk msg σ = true → validateSignature alg σ = .ok ()
   sha256        : ByteArray → ByteArray := id
 
 /-- Convert a `DeterministicSuite` into a `Biscuit.Crypto.SignatureSuite`. -/
@@ -171,6 +172,28 @@ lemma evalDist_bind_pure_bool_le {α : Type} (joint : ProbComp α) (f g : α →
   cases hfx : f x with
   | false => simp
   | true => simp [himp x hx hfx]
+
+lemma evalDist_or_bool_le_add {α : Type} (joint : ProbComp α) (w e1 e2 : α → Bool)
+    (himp : ∀ x ∈ support joint, w x = true → e1 x = true ∨ e2 x = true) :
+    𝒟[joint >>= fun x => pure (w x)] {true} ≤
+      𝒟[joint >>= fun x => pure (e1 x)] {true} + 𝒟[joint >>= fun x => pure (e2 x)] {true} := by
+  let : MeasurableSpace α := ⊤
+  have hMapEq : ∀ (fn : α → Bool),
+      𝒟[joint >>= fun t => pure (fn t)] {true} = 𝒟[joint] (fn ⁻¹' {true}) := by
+    intro fn
+    rw [show (joint >>= fun t => pure (fn t)) = fn <$> joint from bind_pure_comp _ _,
+      evalDist_map _ Measurable.of_discrete,
+      Measure.map_apply Measurable.of_discrete (measurableSet_singleton true)]
+  have h1 : 𝒟[joint >>= fun x => pure (w x)] {true} ≤
+      𝒟[joint >>= fun x => pure (e1 x || e2 x)] {true} :=
+    evalDist_bind_pure_bool_le joint w (fun x => e1 x || e2 x) fun x hx hwx => by
+      simpa [Bool.or_eq_true] using himp x hx hwx
+  refine le_trans h1 ?_
+  rw [hMapEq (fun x => e1 x || e2 x), hMapEq e1, hMapEq e2]
+  have hsub : (fun x => e1 x || e2 x) ⁻¹' {true} ⊆ e1 ⁻¹' {true} ∪ e2 ⁻¹' {true} := by
+    intro x hx
+    simpa [Set.mem_preimage, Set.mem_singleton_iff, Bool.or_eq_true] using hx
+  exact le_trans (measure_mono hsub) (measure_union_le _ _)
 
 lemma evalDist_bind_const {α β : Type} [MeasurableSpace β] (mx : ProbComp α) (my : ProbComp β) :
     𝒟[mx >>= fun _ => my] = 𝒟[my] := by
@@ -520,6 +543,32 @@ lemma ChainValid.authority_nextKey_size {ι : Type} {spec : OracleSpec ι}
         rw [htp] at hpr; exact S.verify_pk_len _ _ _ _ hpr
   · obtain ⟨msg, _, hv⟩ := h.2.1 1 (by omega)
     exact S.verify_pk_len _ _ msg _ hv
+
+/-- Any chain satisfying `ChainValid` has a valid-length `nextKey` at every block `i ≤ tok.blocks.size`. -/
+lemma ChainValid.nextKey_size {ι : Type} {spec : OracleSpec ι}
+    {S : DeterministicSuite spec} {rootPk : PublicKey} {tok : RawToken} {allowSealed : Bool}
+    (h : ChainValid S rootPk tok allowSealed) {i : Nat} (hi : i ≤ tok.blocks.size) :
+    (blockAt tok i).nextKey.bytes.size = (blockAt tok i).nextKey.algorithm.publicKeySize := by
+  by_cases heq : i = tok.blocks.size
+  · subst heq
+    rw [← lastBlock_eq_blockAt]
+    have hpr := h.2.2.2
+    cases htp : tok.proof with
+    | nextSecret skBytes =>
+        rw [htp] at hpr; exact S.public_pk_len _ skBytes _ hpr
+    | finalSignature finalSig =>
+        rw [htp] at hpr; exact S.verify_pk_len _ _ _ _ hpr
+  · obtain ⟨msg, _, hv⟩ := h.2.1 (i + 1) (by omega)
+    rw [blockKey_succ] at hv
+    exact S.verify_pk_len _ _ msg _ hv
+
+/-- Any chain satisfying `ChainValid` has a format-valid signature at every block `i ≤ tok.blocks.size`. -/
+lemma ChainValid.signature_valid {ι : Type} {spec : OracleSpec ι}
+    {S : DeterministicSuite spec} {rootPk : PublicKey} {tok : RawToken} {allowSealed : Bool}
+    (h : ChainValid S rootPk tok allowSealed) {i : Nat} (hi : i ≤ tok.blocks.size) :
+    validateSignature (blockKey rootPk tok i).algorithm (blockAt tok i).signature = .ok () := by
+  obtain ⟨msg, _, hv⟩ := h.2.1 i hi
+  exact S.verify_sig_valid _ _ msg _ hv
 
 /-! ## 4. Chain Completeness from `SignatureAlg.PerfectlyComplete` -/
 

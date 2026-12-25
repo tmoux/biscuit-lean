@@ -488,4 +488,339 @@ theorem blockPayloadV1_att_ne_ext {d₁ d₂ : ByteArray} {pk₁ pk₂ : PublicK
     (fun _ hc => by cases hc; exact hps₁) (fun _ hc => by cases hc; exact hps₂) h
   cases hinj.2.2.2
 
+private def parseDerLengthCopy (bs : ByteArray) (pos : Nat) : Option (Nat × Nat) := do
+  if pos ≥ bs.size then failure
+  let b0 := bs.get! pos
+  if b0 < 0x80 then
+    return (b0.toNat, pos + 1)
+  else
+    let numBytes := (b0 &&& 0x7F).toNat
+    if numBytes == 0 || numBytes > 4 || pos + 1 + numBytes > bs.size then
+      failure
+    if bs.get! (pos + 1) == 0 then
+      failure
+    let len := beBytesToNatRange bs (pos + 1) (pos + 1 + numBytes)
+    if len < 0x80 then failure
+    return (len, pos + 1 + numBytes)
+
+private theorem byteArray_get!_eq_of_prefix {s₁ s₂ : ByteArray} {rest : List UInt8}
+    (hpref : s₁.data.toList ++ rest = s₂.data.toList) {i : Nat} (hi : i < s₁.size) :
+    s₁.get! i = s₂.get! i := by
+  have hle : s₁.size ≤ s₂.size := by
+    have := congrArg List.length hpref
+    simp only [List.length_append, Array.length_toList] at this
+    change s₁.data.size ≤ s₂.data.size
+    omega
+  have hi2 : i < s₂.size := Nat.lt_of_lt_of_le hi hle
+  have h1 : s₁.get! i = s₁.data.toList[i]'hi := by
+    change s₁.data[i]! = _
+    rw [getElem!_pos s₁.data i hi]
+    rfl
+  have h2 : s₂.get! i = s₂.data.toList[i]'hi2 := by
+    change s₂.data[i]! = _
+    rw [getElem!_pos s₂.data i hi2]
+    rfl
+  rw [h1, h2]
+  have hidx := congrArg (·[i]?) hpref
+  rw [List.getElem?_append_left hi, List.getElem?_eq_getElem hi, List.getElem?_eq_getElem hi2] at hidx
+  exact Option.some.inj hidx
+
+private theorem beBytesToNatRange_congr {s₁ s₂ : ByteArray} {start stop : Nat}
+    (hget : ∀ i, start ≤ i → i < stop → s₁.get! i = s₂.get! i) :
+    beBytesToNatRange s₁ start stop = beBytesToNatRange s₂ start stop := by
+  unfold beBytesToNatRange
+  have hloop : ∀ (l : List Nat) (acc : Nat),
+      (∀ i ∈ l, start ≤ i ∧ i < stop) →
+      (forIn l acc (fun i r =>
+        pure (ForInStep.yield ((r <<< 8) ||| (s₁.get! i).toNat)) : Nat → Nat → Id (ForInStep Nat))) =
+      (forIn l acc (fun i r =>
+        pure (ForInStep.yield ((r <<< 8) ||| (s₂.get! i).toNat)) : Nat → Nat → Id (ForInStep Nat))) := by
+    intro l acc hl
+    induction l generalizing acc with
+    | nil => rfl
+    | cons x xs ih =>
+        have ⟨hx1, hx2⟩ := hl x (by simp)
+        simp only [List.forIn_cons, pure, bind]
+        rw [hget x hx1 hx2]
+        exact ih _ (fun i hi => hl i (List.mem_cons_of_mem x hi))
+  change Id.run (forIn [start : stop] 0 _) = Id.run (forIn [start : stop] 0 _)
+  rw [Std.Legacy.Range.forIn_eq_forIn_range']
+  rw [Std.Legacy.Range.forIn_eq_forIn_range']
+  exact hloop _ 0 (fun i hi => by
+    rw [List.mem_range'] at hi
+    rcases hi with ⟨k, hk, rfl⟩
+    simp only [Std.Legacy.Range.size] at hk ⊢
+    omega)
+
+private theorem parseDerLengthCopy_prefix {s₁ s₂ : ByteArray} {pos len nextPos : Nat}
+    {rest : List UInt8} (hpref : s₁.data.toList ++ rest = s₂.data.toList)
+    (h : parseDerLengthCopy s₁ pos = some (len, nextPos)) :
+    parseDerLengthCopy s₂ pos = some (len, nextPos) := by
+  have hle : s₁.size ≤ s₂.size := by
+    have := congrArg List.length hpref
+    simp only [List.length_append, Array.length_toList] at this
+    change s₁.data.size ≤ s₂.data.size
+    omega
+  unfold parseDerLengthCopy at h ⊢
+  simp only [bind, Option.bind, pure, failure, Alternative.failure] at h ⊢
+  split at h
+  · cases h
+  · rename_i hpos
+    have hpos1 : pos < s₁.size := by omega
+    have hpos2 : ¬ (pos ≥ s₂.size) := by omega
+    simp only [hpos2, ↓reduceIte]
+    rw [← byteArray_get!_eq_of_prefix hpref hpos1]
+    split at h
+    · rename_i hb0
+      simp only [hb0, ↓reduceIte]
+      exact h
+    · rename_i hb0
+      simp only [hb0, ↓reduceIte]
+      split at h
+      · cases h
+      · rename_i hbounds
+        have hb : (s₁.get! pos &&& 0x7F).toNat ≠ 0 ∧
+            (s₁.get! pos &&& 0x7F).toNat ≤ 4 ∧
+            pos + 1 + (s₁.get! pos &&& 0x7F).toNat ≤ s₁.size := by
+          simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_or] at hbounds
+          exact ⟨hbounds.1.1, Nat.le_of_not_gt hbounds.1.2, Nat.le_of_not_gt hbounds.2⟩
+        have hnumPos : 0 < (s₁.get! pos &&& 0x7F).toNat := Nat.pos_of_ne_zero hb.1
+        have hbounds2 : ¬ (((s₁.get! pos &&& 0x7F).toNat == 0 ||
+            decide ((s₁.get! pos &&& 0x7F).toNat > 4) ||
+            decide (pos + 1 + (s₁.get! pos &&& 0x7F).toNat > s₂.size)) = true) := by
+          simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_or]
+          exact ⟨⟨hb.1, by omega⟩, by omega⟩
+        rw [show (if (((s₁.get! pos &&& 0x7F).toNat == 0 ||
+            decide ((s₁.get! pos &&& 0x7F).toNat > 4) ||
+            decide (pos + 1 + (s₁.get! pos &&& 0x7F).toNat > s₂.size)) = true) then none
+            else _) = _ from by split; exact absurd ‹_› hbounds2; rfl]
+        have hget1 : s₂.get! (pos + 1) = s₁.get! (pos + 1) :=
+          (byteArray_get!_eq_of_prefix hpref (by omega)).symm
+        have hrange : beBytesToNatRange s₂ (pos + 1) (pos + 1 + (s₁.get! pos &&& 0x7F).toNat) =
+            beBytesToNatRange s₁ (pos + 1) (pos + 1 + (s₁.get! pos &&& 0x7F).toNat) :=
+          beBytesToNatRange_congr (fun i _ hi2 => (byteArray_get!_eq_of_prefix hpref (by omega)).symm)
+        rw [hget1, hrange]
+        exact h
+
+private theorem extract_der_len {alg : Algorithm} {n : Nat} {s : Signature} {rs : Nat × Nat}
+    (hn : alg.ecdsaOrder? = some n)
+    (h : decodeDerEcdsaSig alg s = .ok rs) :
+    s.size ≥ 8 ∧ ∃ seqLen pos1, parseDerLengthCopy s 1 = some (seqLen, pos1) ∧ pos1 + seqLen = s.size := by
+  unfold decodeDerEcdsaSig at h
+  rw [hn] at h
+  dsimp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at h
+  split at h
+  · cases h
+  · rename_i hsz
+    have hs8 : s.size ≥ 8 := by
+      simp only [Bool.or_eq_true, decide_eq_true_eq, bne_iff_ne] at hsz
+      omega
+    split at h
+    · rename_i seqLen pos1 hlen
+      split at h
+      · cases h
+      · rename_i hpos
+        exact ⟨hs8, seqLen, pos1, hlen, by simpa [bne_iff_ne] using hpos⟩
+    · cases h
+
+/-- Validated signatures are prefix-free: no valid signature is a proper prefix of another
+    valid signature for the same algorithm. -/
+theorem validateSignature_no_proper_prefix (alg : Algorithm) (s₁ s₂ : Signature)
+    (h₁ : validateSignature alg s₁ = .ok ())
+    (h₂ : validateSignature alg s₂ = .ok ())
+    {rest : List UInt8} (hpref : s₁.data.toList ++ rest = s₂.data.toList) :
+    rest = [] := by
+  have hlen : s₁.size + rest.length = s₂.size := by
+    have := congrArg List.length hpref
+    simpa [List.length_append] using this
+  have hsz_eq : s₁.size = s₂.size := by
+    cases alg with
+    | ed25519 =>
+        dsimp only [validateSignature] at h₁ h₂
+        have hs1 : s₁.size = 64 := by
+          split at h₁
+          · exact beq_iff_eq.mp ‹_›
+          · cases h₁
+        have hs2 : s₂.size = 64 := by
+          split at h₂
+          · exact beq_iff_eq.mp ‹_›
+          · cases h₂
+        omega
+    | secp256r1 =>
+        unfold validateSignature at h₁ h₂
+        simp only [bind, Except.bind, pure, Except.pure] at h₁ h₂
+        cases hd₁ : decodeDerEcdsaSig .secp256r1 s₁ with
+        | error _ => simp [hd₁] at h₁
+        | ok rs₁ =>
+          cases hd₂ : decodeDerEcdsaSig .secp256r1 s₂ with
+          | error _ => simp [hd₂] at h₂
+          | ok rs₂ =>
+            obtain ⟨_, seqLen₁, pos₁, hp₁, he₁⟩ := extract_der_len (n := Algorithm.secp256r1Order) rfl hd₁
+            obtain ⟨_, seqLen₂, pos₂, hp₂, he₂⟩ := extract_der_len (n := Algorithm.secp256r1Order) rfl hd₂
+            have hp₁' := parseDerLengthCopy_prefix hpref hp₁
+            rw [hp₁'] at hp₂
+            cases hp₂
+            omega
+    | secp384r1 =>
+        unfold validateSignature at h₁ h₂
+        simp only [bind, Except.bind, pure, Except.pure] at h₁ h₂
+        cases hd₁ : decodeDerEcdsaSig .secp384r1 s₁ with
+        | error _ => simp [hd₁] at h₁
+        | ok rs₁ =>
+          cases hd₂ : decodeDerEcdsaSig .secp384r1 s₂ with
+          | error _ => simp [hd₂] at h₂
+          | ok rs₂ =>
+            obtain ⟨_, seqLen₁, pos₁, hp₁, he₁⟩ := extract_der_len (n := Algorithm.secp384r1Order) rfl hd₁
+            obtain ⟨_, seqLen₂, pos₂, hp₂, he₂⟩ := extract_der_len (n := Algorithm.secp384r1Order) rfl hd₂
+            have hp₁' := parseDerLengthCopy_prefix hpref hp₁
+            rw [hp₁'] at hp₂
+            cases hp₂
+            omega
+  exact List.eq_nil_of_length_eq_zero (by omega)
+
+/-- One-sided injectivity of attenuation `blockPayloadV1` against a plain (no external signature)
+    honest attenuation payload, using signature prefix-freeness instead of `NoSublist` on signatures. -/
+theorem blockPayloadV1_injective_att_noExt (alg : Algorithm)
+    {d₁ d₂ : ByteArray} {pk₁ pk₂ : PublicKey}
+    {ps₁ ps₂ : Signature} {es₁ : Option Signature}
+    (hd₂ : NoSublist (tagPrefixList "ALGORITHM") d₂.data.toList)
+    (hnoZeroExt : ∀ rest, d₁.data.toList ≠ d₂.data.toList ++ 0 :: rest)
+    (hpk₁ : pk₁.bytes.size = pk₁.algorithm.publicKeySize)
+    (hpk₂ : pk₂.bytes.size = pk₂.algorithm.publicKeySize)
+    (hsig₁ : validateSignature alg ps₁ = .ok ())
+    (hsig₂ : validateSignature alg ps₂ = .ok ())
+    (h : blockPayloadV1 d₁ pk₁ (some ps₁) es₁ = blockPayloadV1 d₂ pk₂ (some ps₂) none) :
+    d₁ = d₂ ∧ pk₁ = pk₂ ∧ ps₁ = ps₂ ∧ es₁ = none := by
+  have hd : d₁ = d₂ := blockPayloadV1_injective_blockData hd₂ hnoZeroExt h
+  subst hd
+  have hdecomp : ∀ d pk ps es, (blockPayloadV1 d pk ps es).data.toList =
+      tagBlock.data.toList ++ tagVersion.data.toList ++ (u32ToLeBytes 1).data.toList ++
+      tagPayload.data.toList ++ d.data.toList ++ tagAlgorithm.data.toList ++
+      pk.algorithm.toLeBytes.data.toList ++ tagNextKey.data.toList ++
+      pk.bytes.data.toList ++ tailOf ps es := by
+    intro d pk ps es
+    unfold blockPayloadV1
+    cases ps <;> cases es <;> simp [tailOf, optTag, List.append_assoc]
+  have hl := congrArg (fun b => b.data.toList) h
+  rw [hdecomp, hdecomp] at hl
+  simp only [List.append_assoc, List.append_cancel_left_eq] at hl
+  have hlenA : pk₁.algorithm.toLeBytes.data.toList.length = pk₂.algorithm.toLeBytes.data.toList.length := by
+    show pk₁.algorithm.toLeBytes.size = pk₂.algorithm.toLeBytes.size
+    rw [algorithm_toLeBytes_size, algorithm_toLeBytes_size]
+  obtain ⟨halgL, hrest2⟩ := List.append_inj (by simpa [List.append_assoc] using hl) hlenA
+  have halg : pk₁.algorithm = pk₂.algorithm := algorithm_toLeBytes_injective (byteArray_ext_toList halgL)
+  have hrest3 : pk₁.bytes.data.toList ++ tailOf (some ps₁) es₁ =
+      pk₂.bytes.data.toList ++ tailOf (some ps₂) none := by
+    simpa [List.append_assoc] using hrest2
+  have hlenPk : pk₁.bytes.data.toList.length = pk₂.bytes.data.toList.length := by
+    show pk₁.bytes.size = pk₂.bytes.size; rw [hpk₁, hpk₂, halg]
+  obtain ⟨hpkL, htail⟩ := List.append_inj hrest3 hlenPk
+  have hpk : pk₁ = pk₂ := by
+    cases pk₁; cases pk₂; simp only at halg hpkL; subst halg
+    exact congrArg _ (byteArray_ext_toList hpkL)
+  simp only [tailOf, optTag, List.append_assoc, List.append_nil, List.append_cancel_left_eq] at htail
+  have hrestNil : optTag tagExternalSig es₁ = [] :=
+    validateSignature_no_proper_prefix alg ps₁ ps₂ hsig₁ hsig₂ htail
+  have hes : es₁ = none := by
+    cases es₁ with
+    | none => rfl
+    | some e =>
+        have hne : tagExternalSig.data.toList ≠ [] := by decide
+        simp [optTag, List.append_eq_nil_iff, hne] at hrestNil
+  subst hes
+  simp only [List.append_nil] at htail
+  exact ⟨rfl, hpk, byteArray_ext_toList htail, rfl⟩
+
+/-- One-sided injectivity of `externalPayloadV1`: requires `\0PREVSIG` delimiter-freeness only on
+    `d₂` and that `d₁` does not extend `d₂` by a leading `0` byte. -/
+theorem externalPayloadV1_injective_one_sided {d₁ d₂ : ByteArray} {ps₁ ps₂ : Signature}
+    (hd₂ : NoSublist (tagPrefixList "PREVSIG") d₂.data.toList)
+    (hnoZeroExt : ∀ rest, d₁.data.toList ≠ d₂.data.toList ++ 0 :: rest)
+    (h : externalPayloadV1 d₁ ps₁ = externalPayloadV1 d₂ ps₂) :
+    d₁ = d₂ ∧ ps₁ = ps₂ := by
+  have hl := congrArg (fun b => b.data.toList) h
+  unfold externalPayloadV1 at hl
+  simp only [ByteArray.data_append, Array.toList_append, List.append_assoc,
+    List.append_cancel_left_eq] at hl
+  have htag : tagPrevSig.data.toList = 0 :: "PREVSIG".toUTF8.data.toList ++ [0] := by decide
+  have hmid : ∀ c ∈ "PREVSIG".toUTF8.data.toList, c ≠ 0 := by decide
+  have hsplit : d₁.data.toList ++ (0 :: "PREVSIG".toUTF8.data.toList ++ [0]) ++ ps₁.data.toList =
+      d₂.data.toList ++ (0 :: "PREVSIG".toUTF8.data.toList ++ [0]) ++ ps₂.data.toList := by
+    simpa [List.append_assoc, htag] using hl
+  have hd : d₁ = d₂ := by
+    by_cases hlen : d₁.data.toList.length ≤ d₂.data.toList.length
+    · exact byteArray_ext_toList (unique_zero_delim_split_le hmid hd₂ hsplit hlen)
+    · exfalso
+      have hgt : d₂.data.toList.length + 1 ≤ d₁.data.toList.length := by omega
+      have htake := congrArg (List.take (d₂.data.toList.length + 1))
+        (by simpa [List.append_assoc] using hsplit)
+      rw [List.take_append_of_le_length hgt, List.take_append] at htake
+      simp only [List.take_of_length_le (Nat.le_succ _), Nat.add_sub_cancel_left,
+        List.take_succ_cons, List.take_zero] at htake
+      exact hnoZeroExt (d₁.data.toList.drop (d₂.data.toList.length + 1)) (by
+        calc d₁.data.toList
+          _ = d₁.data.toList.take (d₂.data.toList.length + 1) ++
+                d₁.data.toList.drop (d₂.data.toList.length + 1) := (List.take_append_drop _ _).symm
+          _ = (d₂.data.toList ++ [0]) ++ d₁.data.toList.drop (d₂.data.toList.length + 1) := by
+                rw [htake]
+          _ = d₂.data.toList ++ 0 :: d₁.data.toList.drop (d₂.data.toList.length + 1) := by
+                simp [List.append_assoc])
+  subst hd
+  exact ⟨rfl, externalPayloadV1_injective_prevSig h⟩
+
+/-- Computable contiguous-sublist test on byte lists. -/
+def hasSublistBool (needle haystack : List UInt8) : Bool :=
+  needle.isPrefixOf haystack ||
+    match haystack with
+    | [] => false
+    | _ :: t => hasSublistBool needle t
+
+private theorem isPrefixOf_eq_false_iff {needle haystack : List UInt8} :
+    needle.isPrefixOf haystack = false ↔ ∀ s, needle ++ s ≠ haystack := by
+  induction needle generalizing haystack with
+  | nil => simp
+  | cons a as ih =>
+      cases haystack with
+      | nil => simp
+      | cons b bs =>
+          simp only [List.isPrefixOf_cons_cons, Bool.and_eq_false_iff, beq_eq_false_iff_ne]
+          constructor
+          · intro h s heq
+            simp only [List.cons_append, List.cons.injEq] at heq
+            rcases h with hab | hpref
+            · exact hab heq.1
+            · exact (ih.mp hpref) s heq.2
+          · intro h
+            by_cases hab : a = b
+            · right
+              refine ih.mpr fun s heq => h s ?_
+              simp [hab, heq]
+            · left; exact hab
+
+/-- `hasSublistBool needle haystack = false` holds iff `NoSublist needle haystack`. -/
+theorem hasSublistBool_eq_false_iff (needle haystack : List UInt8) :
+    hasSublistBool needle haystack = false ↔ NoSublist needle haystack := by
+  induction haystack with
+  | nil =>
+      simp only [hasSublistBool, Bool.or_false, isPrefixOf_eq_false_iff, NoSublist]
+      constructor
+      · intro h p s heq
+        cases p with
+        | nil => exact h s (by simpa using heq)
+        | cons _ _ => simp at heq
+      · intro h s heq
+        exact h [] s (by simpa using heq)
+  | cons x xs ih =>
+      simp only [hasSublistBool, Bool.or_eq_false_iff, isPrefixOf_eq_false_iff, ih, NoSublist]
+      constructor
+      · rintro ⟨hhead, htail⟩ p s heq
+        cases p with
+        | nil => exact hhead s (by simpa using heq)
+        | cons p₀ ps =>
+            simp only [List.cons_append, List.cons.injEq] at heq
+            exact htail ps s heq.2
+      · intro h
+        refine ⟨fun s heq => h [] s (by simpa using heq), fun p s heq => ?_⟩
+        exact h (x :: p) s (by simp [heq])
+
 end BiscuitProofs.Crypto
