@@ -204,9 +204,21 @@ def decodeRunLimitsSlice (depth : Nat) (buf : ByteArray) (pos endPos : Nat) :
 def decodeRunLimits (buf : ByteArray) (limits : DecodeLimits := {}) : Except DecodeError RunLimits :=
   decodeTopLevel limits buf decodeRunLimitsSlice
 
+def _root_.Biscuit.Datalog.Origin.fitsUInt32 : Origin → Bool
+  | .authorizer => true
+  | .block id   => id < UInt32.size
+
+def encodeOriginChecked : Origin → Except DecodeError ByteArray
+  | .authorizer => .ok (fieldMessage 1 encodeEmpty)
+  | .block id   =>
+      if id < UInt32.size then .ok (fieldUInt32 2 id.toUInt32)
+      else .error (.invalidOrigin "block origin index exceeds UInt32 range")
+
 def encodeOrigin : Origin → ByteArray
   | .authorizer => fieldMessage 1 encodeEmpty
-  | .block id   => fieldUInt32 2 id.toUInt32
+  | .block id   =>
+      if id < UInt32.size then fieldUInt32 2 id.toUInt32
+      else fieldVarint 2 (UInt64.ofNat UInt32.size)
 
 def decodeOriginSlice (depth : Nat) (buf : ByteArray) (pos endPos : Nat) :
     Except DecodeError Origin :=

@@ -51,6 +51,7 @@ inductive DecodeError where
   | depthLimitExceeded
   | sizeLimitExceeded
   | invalidFfiName (message : String)
+  | invalidOrigin (reason : String)
   deriving Repr, DecidableEq, BEq
 
 structure DecodeLimits where

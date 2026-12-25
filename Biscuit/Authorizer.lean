@@ -765,6 +765,8 @@ def toSnapshotBytes (auth : Authorizer) : ByteArray :=
 
 def fromSnapshot (snap : AuthorizerSnapshot) : Except AuthError Authorizer := do
   let w := snap.world
+  if w.blocks.size ≥ UInt32.size then
+    throw (.decode (.invalidOrigin "too many snapshot blocks for UInt32 Origin"))
   let st ← match SymbolTable.isolated w.symbols w.publicKeys with
     | .ok s    => pure s
     | .error e => throw (.symbol e)
@@ -810,6 +812,12 @@ def fromSnapshot (snap : AuthorizerSnapshot) : Except AuthError Authorizer := do
     steps := snap.elapsedSteps.getD 0
   }
   for gf in w.generatedFacts do
+    if gf.origins.isEmpty then
+      throw (.decode (.invalidOrigin "GeneratedFacts.origins cannot be empty"))
+    for o in gf.origins do
+      if let .block k := o then
+        if k ≥ w.blocks.size then
+          throw (.decode (.invalidOrigin s!"GeneratedFacts block origin {k} out of bounds ({w.blocks.size})"))
     for h : j in [0 : gf.facts.size] do
       let f := gf.facts[j]
       if let .error e := f.validate then
@@ -817,6 +825,16 @@ def fromSnapshot (snap : AuthorizerSnapshot) : Except AuthError Authorizer := do
       if let .error e := (remapFact st f).run st then
         throw (.symbol e)
       world := world.addTaggedFact { origins := gf.origins, fact := f }
+  let effLimits := { snap.limits with maxSteps := some (snap.limits.maxSteps.getD RunLimits.defaultMaxSteps) }
+  let allRulesEmpty := w.authorizerBlock.rules.isEmpty && blocks.all (·.rules.isEmpty)
+  let hasAllBaseFacts :=
+    w.authorizerBlock.facts.all (fun f => world.containsTaggedFact { origins := #[.authorizer], fact := f }) &&
+    (List.range blocks.size).all (fun i =>
+      match blocks[i]? with
+      | some b => b.facts.all (fun f => world.containsTaggedFact { origins := #[.block i], fact := f })
+      | none   => true)
+  let converged :=
+    w.iterations > 0 || (allRulesEmpty && hasAllBaseFacts && world.facts.size ≤ effLimits.maxFacts.toNat)
   pure {
     symbols := st
     scopes := w.authorizerBlock.scope
@@ -826,8 +844,8 @@ def fromSnapshot (snap : AuthorizerSnapshot) : Except AuthError Authorizer := do
     policies := w.authorizerPolicies
     tokenBlocks := blocks
     world := world
-    worldConverged := w.iterations > 0
-    limits := { snap.limits with maxSteps := some (snap.limits.maxSteps.getD RunLimits.defaultMaxSteps) }
+    worldConverged := converged
+    limits := effLimits
     executionTime := snap.executionTime
   }
 

@@ -513,4 +513,108 @@ theorem thirdPartyBlockContents_roundtrip (c : ThirdPartyBlockContents) (limits 
   rw [show f1.size + f2.size = ByteArray.empty.size + (f1 ++ f2).size by simp, decodeFields_empty]
   rfl
 
+/-! ### 3. `Origin` Round-Trip & Overflow Rejection -/
+
+theorem decodeOriginSlice_encodeOrigin (depth : Nat) (pre post : ByteArray)
+    (o : Origin) (hd : 1 ≤ depth) (hfit : o.fitsUInt32 = true) :
+    decodeOriginSlice depth (pre ++ encodeOrigin o ++ post) pre.size
+      (pre.size + (encodeOrigin o).size) = .ok o := by
+  obtain ⟨depth', rfl⟩ := Nat.exists_eq_succ_of_ne_zero (by omega : depth ≠ 0)
+  cases o with
+  | authorizer =>
+      unfold decodeOriginSlice encodeOrigin; dsimp only
+      rw [step_fieldMessage pre encodeEmpty post _ 1 (by decide) (by decide) (Nat.le_refl _)
+        none (some Origin.authorizer) _ (by
+          simp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
+          rw [decodeSubmessage_at pre encodeEmpty post _ 1 (decodeEmptySlice depth') ()
+            (by decide) (Nat.le_refl _) (by simp)
+            (by unfold decodeEmptySlice; simp [encodeEmpty, decodeFields_empty])])]
+      rw [decodeFields_empty]; rfl
+  | block id =>
+      have hlt : id < UInt32.size := by simpa [Origin.fitsUInt32] using hfit
+      unfold decodeOriginSlice encodeOrigin; dsimp only
+      simp only [hlt, ↓reduceIte]
+      rw [step_fieldUInt32 pre post _ 2 id.toUInt32 (by decide) (by decide) (Nat.le_refl _)
+        none (some (Origin.block id.toUInt32.toNat)) _ (by
+          simp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
+          rw [decodeUInt32Field_at pre post _ 2 id.toUInt32 (Nat.le_refl _)])]
+      have hnat : id.toUInt32.toNat = id := Nat.mod_eq_of_lt hlt
+      rw [decodeFields_empty, hnat]; rfl
+
+theorem origin_roundtrip (o : Origin) (limits : DecodeLimits := {})
+    (hfit : o.fitsUInt32 = true)
+    (hd : 1 ≤ limits.maxDepth)
+    (hlim : (encodeOrigin o).size ≤ limits.maxMessageSize) :
+    decodeOrigin (encodeOrigin o) limits = .ok o :=
+  decodeTopLevel_of_slice limits _ _ o hlim
+    (decodeOriginSlice_encodeOrigin _ _ _ o hd hfit)
+
+theorem decodeOrigin_encodeOrigin_overflow (id : Nat) (limits : DecodeLimits := {})
+    (hge : ¬id < UInt32.size) :
+    ∃ e, decodeOrigin (encodeOrigin (.block id)) limits = .error e := by
+  unfold decodeOrigin decodeTopLevel encodeOrigin
+  simp only [hge, ↓reduceIte]
+  by_cases hsz : (fieldVarint 2 (UInt64.ofNat UInt32.size)).size > limits.maxMessageSize
+  · exact ⟨.sizeLimitExceeded, by simp [hsz]⟩
+  · simp only [hsz, ↓reduceIte]
+    cases hd : limits.maxDepth with
+    | zero => exact ⟨.depthLimitExceeded, rfl⟩
+    | succ depth' =>
+        refine ⟨.malformedVarint, ?_⟩
+        let f := fieldVarint 2 (UInt64.ofNat UInt32.size)
+        have hpos_tag : 0 < (encodeTag 2 .varint).size := encodeVarint_size_pos _
+        have hszf : f.size = (encodeTag 2 .varint).size + (encodeVarint (UInt64.ofNat UInt32.size)).size :=
+          ByteArray.size_append
+        have hpos_f : 0 < f.size := by
+          have := encodeVarint_size_pos (UInt64.ofNat UInt32.size); omega
+        have htag : decodeTag f 0 = .ok (2, .varint, (encodeTag 2 .varint).size) := by
+          simpa [f, fieldVarint] using decodeTag_at ByteArray.empty (encodeVarint (UInt64.ofNat UInt32.size))
+            2 .varint (by decide) (by decide)
+        have hvar : decodeVarint f (encodeTag 2 .varint).size =
+            .ok (UInt64.ofNat UInt32.size, f.size) := by
+          simpa [f, fieldVarint, hszf] using decodeVarint_at (encodeTag 2 .varint) ByteArray.empty
+            (UInt64.ofNat UInt32.size)
+        have hov : (UInt64.ofNat UInt32.size > 0xFFFFFFFF) = true := by decide
+        have hdu32 : decodeUInt32Field f 2 .varint (encodeTag 2 .varint).size f.size =
+            .error .malformedVarint := by
+          unfold decodeUInt32Field decodeUInt32
+          rw [expectWireType_self]
+          simp only [Bind.bind, Except.bind, Pure.pure, Except.pure, hvar, hov, ↓reduceIte]
+          rfl
+        unfold decodeOriginSlice
+        change (decodeFields f 0 f.size none _ >>= requireField "Origin" "Content") =
+          .error .malformedVarint
+        unfold decodeFields
+        obtain ⟨k, hk⟩ := Nat.exists_eq_succ_of_ne_zero (by omega : f.size ≠ 0)
+        conv => lhs; arg 1; rw [show f.size - 0 = k + 1 by omega]
+        unfold decodeFieldsLoop
+        dsimp only [f] at hdu32
+        simp only [show ¬(0 ≥ f.size) by omega, ↓reduceIte, htag,
+          show ¬((encodeTag 2 .varint).size > f.size) by omega, hdu32, Bind.bind, Except.bind]
+
+theorem decodeOrigin_encodeOrigin_eq (o o' : Origin) (limits : DecodeLimits := {})
+    (h : decodeOrigin (encodeOrigin o) limits = .ok o') : o' = o := by
+  by_cases hfit : o.fitsUInt32 = true
+  · by_cases hsz : (encodeOrigin o).size ≤ limits.maxMessageSize
+    · cases hd : limits.maxDepth with
+      | zero =>
+          unfold decodeOrigin decodeTopLevel at h
+          simp only [show ¬((encodeOrigin o).size > limits.maxMessageSize) by omega, ↓reduceIte, hd,
+            decodeOriginSlice] at h
+          cases h
+      | succ depth' =>
+          have hok := origin_roundtrip o limits hfit (by omega) hsz
+          rw [hok] at h
+          exact (Except.ok.inj h).symm
+    · unfold decodeOrigin decodeTopLevel at h
+      simp only [show (encodeOrigin o).size > limits.maxMessageSize by omega, ↓reduceIte] at h
+      cases h
+  · cases o with
+    | authorizer => simp [Origin.fitsUInt32] at hfit
+    | block id =>
+        have hge : ¬id < UInt32.size := by simpa [Origin.fitsUInt32] using hfit
+        obtain ⟨e, he⟩ := decodeOrigin_encodeOrigin_overflow id limits hge
+        rw [he] at h
+        cases h
+
 end BiscuitProofs.Format

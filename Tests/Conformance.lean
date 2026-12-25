@@ -386,6 +386,65 @@ private def runLifecycleSmokeTest : IO Unit := do
         throw (IO.userError s!"fromSnapshot expected default maxSteps={RunLimits.defaultMaxSteps}, got {repr restored.limits.maxSteps}")
   | .error e =>
       throw (IO.userError s!"fromSnapshot(maxSteps=none) failed: {formatAuthErrorBrief {} e}")
+  -- Verify fromSnapshot rejects GeneratedFacts with empty origins (no universal authority escalation)
+  let dummyFact : Fact := { predicate := { name := 0, terms := #[.integer 1] } }
+  let baseSnap := Authorizer.empty.toSnapshot
+  let snapEmptyOrigins : Protobuf.AuthorizerSnapshot := {
+    baseSnap with
+    world := { baseSnap.world with generatedFacts := #[{ origins := #[], facts := #[dummyFact] }] }
+  }
+  match Authorizer.fromSnapshot snapEmptyOrigins with
+  | .error (.decode (.invalidOrigin _)) => pure ()
+  | .error e =>
+      throw (IO.userError s!"fromSnapshot(empty origins) expected invalidOrigin, got {formatAuthErrorBrief {} e}")
+  | .ok _ =>
+      throw (IO.userError "fromSnapshot(empty origins) unexpectedly succeeded")
+  -- Verify fromSnapshot rejects GeneratedFacts with out-of-bounds block origin
+  let snapOobOrigin : Protobuf.AuthorizerSnapshot := {
+    baseSnap with
+    world := { baseSnap.world with generatedFacts := #[{ origins := #[.block 5], facts := #[dummyFact] }] }
+  }
+  match Authorizer.fromSnapshot snapOobOrigin with
+  | .error (.decode (.invalidOrigin _)) => pure ()
+  | .error e =>
+      throw (IO.userError s!"fromSnapshot(oob origin) expected invalidOrigin, got {formatAuthErrorBrief {} e}")
+  | .ok _ =>
+      throw (IO.userError "fromSnapshot(oob origin) unexpectedly succeeded")
+  -- Verify Origin encoding/decoding rejects UInt32 overflow instead of truncating to block 0
+  match Protobuf.encodeOriginChecked (.block UInt32.size) with
+  | .error (.invalidOrigin _) => pure ()
+  | .error e =>
+      throw (IO.userError s!"encodeOriginChecked(UInt32.size) expected invalidOrigin, got {repr e}")
+  | .ok bs =>
+      throw (IO.userError s!"encodeOriginChecked(UInt32.size) unexpectedly encoded {bs.size} bytes")
+  match Protobuf.decodeOrigin (Protobuf.encodeOrigin (.block UInt32.size)) with
+  | .error _ => pure ()
+  | .ok o =>
+      throw (IO.userError s!"decodeOrigin(encodeOrigin (.block UInt32.size)) truncated to {repr o}")
+  -- Verify rule-free Authorizer snapshot round-trip preserves worldConverged and authorize at tight maxSteps
+  let rfInit := Authorizer.empty.withLimits { RunLimits.specDefault with maxSteps := some 4 }
+  let rfAuth ← match rfInit.addCode "a(1); check if a(1); allow if a(1);" with
+    | .ok a    => pure a
+    | .error e => throw (IO.userError s!"rule-free addCode failed: {formatAuthErrorBrief {} e}")
+  let (rfFinal, rfDec) := rfAuth.evaluate
+  match rfDec with
+  | .allow 0 => pure ()
+  | _ => throw (IO.userError s!"rule-free evaluate expected allow(0)")
+  if rfFinal.world.iterations != 0 then
+    throw (IO.userError s!"rule-free evaluate expected iterations=0, got {rfFinal.world.iterations}")
+  if rfFinal.world.steps != 2 then
+    throw (IO.userError s!"rule-free evaluate expected steps=2, got {rfFinal.world.steps}")
+  match Authorizer.fromSnapshotBytes rfFinal.toSnapshotBytes with
+  | .error e =>
+      throw (IO.userError s!"rule-free fromSnapshotBytes failed: {formatAuthErrorBrief rfFinal.symbols e}")
+  | .ok restored =>
+      if !restored.worldConverged then
+        throw (IO.userError "rule-free snapshot round-trip expected worldConverged=true")
+      if restored.world.steps != 2 then
+        throw (IO.userError s!"rule-free snapshot round-trip expected steps=2, got {restored.world.steps}")
+      match restored.authorize with
+      | .allow 0 => pure ()
+      | _ => throw (IO.userError "rule-free snapshot restored.authorize expected allow(0)")
   -- Verify query runs 0-body authorizer rules even when facts and tokenBlocks are empty
   let ruleOnlyAuth ← match Authorizer.empty.addCode "derived(42) <- true;" with
     | .ok a    => pure a
