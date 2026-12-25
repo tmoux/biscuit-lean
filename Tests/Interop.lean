@@ -546,16 +546,16 @@ private def testRegressions : IO Unit := do
   let rootKp ← expectOk "reg keygen" (← suite.keygen .secp384r1) (reprStr ·)
   let extKp  ← expectOk "reg ext keygen" (← suite.keygen .secp384r1) (reprStr ·)
   assertTrue "createToken rejects invalid version 2"
-    ((← createToken suite rootKp.secretKey "a(1);" (version := 2)) |>.isOk |>.not)
+    ((← createToken suite rootKp.secretKey "a(1);" (version := some 2)) |>.isOk |>.not)
   assertTrue "createToken rejects v3 block with v6 reject-if"
-    ((← createToken suite rootKp.secretKey "reject if a(1);" (version := 3)) |>.isOk |>.not)
+    ((← createToken suite rootKp.secretKey "reject if a(1);" (version := some 3)) |>.isOk |>.not)
   assertTrue "createToken rejects v3 block with v4 check-all"
-    ((← createToken suite rootKp.secretKey "check all a(1);" (version := 3)) |>.isOk |>.not)
+    ((← createToken suite rootKp.secretKey "check all a(1);" (version := some 3)) |>.isOk |>.not)
   let tok0 ← expectOk "reg createToken v3"
-    (← createToken suite rootKp.secretKey "a(1);" (version := 3)) (fmtAuthErr {})
+    (← createToken suite rootKp.secretKey "a(1);" (version := some 3)) (fmtAuthErr {})
   let req0 ← expectOk "reg 3p req" (createThirdPartyRequest tok0) (fmtAuthErr {})
   assertTrue "createThirdPartyBlock rejects v4"
-    ((← createThirdPartyBlock suite req0 extKp.secretKey "b(1);" (version := 4)) |>.isOk |>.not)
+    ((← createThirdPartyBlock suite req0 extKp.secretKey "b(1);" (version := some 4)) |>.isOk |>.not)
   -- Snapshot rejects duplicate/default-overlapping symbols and authorizer `previous` scope
   let badSnapDup : Protobuf.AuthorizerSnapshot := {
     Authorizer.empty.toSnapshot with
@@ -636,6 +636,76 @@ private def testRegressions : IO Unit := do
   assertTrue "384 block-0 externalSignature fails authorityCannotHaveExternalSignature"
     (match verifyChain suite rootKp.publicKey authExt384 with
      | .error .authorityCannotHaveExternalSignature => true | _ => false)
+
+  -- 6. Auto-computed minimal block versions when `version` is omitted
+  let tokAuto3 ← expectOk "auto v3"
+    (← createToken suite rootKp.secretKey "a(1);") (fmtAuthErr {})
+  assertTrue "auto v3 for a(1);" (tokAuto3.blocks[0]?.bind (·.version) == some 3)
+  let tokAuto4a ← expectOk "auto v4 check all"
+    (← createToken suite rootKp.secretKey "check all a(1);") (fmtAuthErr {})
+  assertTrue "auto v4 for check all a(1);" (tokAuto4a.blocks[0]?.bind (·.version) == some 4)
+  let tokAuto4b ← expectOk "auto v4 !=="
+    (← createToken suite rootKp.secretKey "check if 1 !== 2;") (fmtAuthErr {})
+  assertTrue "auto v4 for check if 1 !== 2;" (tokAuto4b.blocks[0]?.bind (·.version) == some 4)
+  let tokAuto5a ← expectOk "auto v5 =="
+    (← createToken suite rootKp.secretKey "check if 1 == \"a\";") (fmtAuthErr {})
+  assertTrue "auto v5 for check if 1 == \"a\";" (tokAuto5a.blocks[0]?.bind (·.version) == some 5)
+  let reqAuto ← expectOk "auto 3p req" (createThirdPartyRequest tokAuto3) (fmtAuthErr {})
+  let c3pAuto ← expectOk "auto v5 3p block"
+    (← createThirdPartyBlock suite reqAuto extKp.secretKey "b(1);") (fmtAuthErr {})
+  let blk3pAuto ← expectOk "decode auto v5 3p block" (decodeBlock c3pAuto.payload) (reprStr ·)
+  assertTrue "auto v5 for 3p block b(1);" (blk3pAuto.version == some 5)
+  let tokAuto6a ← expectOk "auto v6 reject if"
+    (← createToken suite rootKp.secretKey "reject if a(1);") (fmtAuthErr {})
+  assertTrue "auto v6 for reject if a(1);" (tokAuto6a.blocks[0]?.bind (·.version) == some 6)
+  let tokAuto6b ← expectOk "auto v6 null"
+    (← createToken suite rootKp.secretKey "a(null);") (fmtAuthErr {})
+  assertTrue "auto v6 for a(null);" (tokAuto6b.blocks[0]?.bind (·.version) == some 6)
+  let tokExplicit6 ← expectOk "explicit some 6"
+    (← createToken suite rootKp.secretKey "a(1);" (version := some 6)) (fmtAuthErr {})
+  assertTrue "explicit version := some 6 stamps some 6" (tokExplicit6.blocks[0]?.bind (·.version) == some 6)
+  assertTrue "explicit version := 2 still rejected"
+    ((← createToken suite rootKp.secretKey "a(1);" (version := some 2)) |>.isOk |>.not)
+  assertTrue "under-versioned explicit version := 3 on reject if still rejected"
+    ((← createToken suite rootKp.secretKey "reject if a(1);" (version := some 3)) |>.isOk |>.not)
+
+  -- 7. Wall-clock timeout enforcement & executionTime accounting via Authorizer.*IO
+  let zeroTimeAuth ← expectOk "zeroTimeAuth"
+    ((Authorizer.empty.withLimits { maxFacts := 100, maxIterations := 100, maxTimeMs := 0, maxSteps := some 1000 })
+      |>.addCode "a(1); allow if a(1);") (fmtAuthErr {})
+  assertTrue "maxTimeMs=0 authorizeIO returns timeout"
+    ((← zeroTimeAuth.authorizeIO) == .deny (.datalog .timeout))
+  assertTrue "maxTimeMs=0 queryCodeIO returns timeout"
+    (match ← zeroTimeAuth.queryCodeIO "out($x) <- a($x)" with
+     | .error (.datalog .timeout) => true | _ => false)
+
+  let numFacts := String.intercalate " " ((List.range 30).map fun i => s!"num({i});")
+  let cartesianCode :=
+    numFacts ++ " check if num($a), num($b), num($c), num($d), $a + $b + $c + $d == 999; allow if true;"
+  let cartesianAuth ← expectOk "cartesianAuth"
+    ((Authorizer.empty.withLimits { maxFacts := 100000, maxIterations := 100, maxTimeMs := 1, maxSteps := none })
+      |>.addCode cartesianCode) (fmtAuthErr {})
+  let t0 ← IO.monoNanosNow
+  let cartesianDec ← cartesianAuth.authorizeIO
+  let t1 ← IO.monoNanosNow
+  let elapsedMs := (t1 - t0) / 1000000
+  IO.println s!"  [info] Cartesian 4-way join timeout elapsed: {elapsedMs}ms"
+  assertTrue "Cartesian join authorizeIO returns timeout"
+    (cartesianDec == .deny (.datalog .timeout))
+  assertTrue s!"Cartesian join aborted promptly ({elapsedMs}ms < 1000ms)"
+    (elapsedMs < 1000)
+
+  let timedAuth ← expectOk "timedAuth"
+    ((Authorizer.empty.withLimits { maxFacts := 100, maxIterations := 100, maxTimeMs := 1000, maxSteps := some 1000 })
+      |>.addCode "a(1); a(2); b($x) <- a($x); allow if b(2);") (fmtAuthErr {})
+  let (doneAuth, timedDec) ← timedAuth.evaluateIO
+  assertTrue "timedAuth evaluateIO allow(0)" (timedDec == .allow 0)
+  assertTrue s!"timedAuth executionTime > 0 (got {doneAuth.executionTime}ns)"
+    (doneAuth.executionTime > 0)
+  let timedRestored ← expectOk "timedRestored snapshot"
+    (Authorizer.fromSnapshotBytes doneAuth.toSnapshotBytes) (fmtAuthErr {})
+  assertTrue "executionTime round-trips through snapshot"
+    (timedRestored.executionTime == doneAuth.executionTime)
 
 def main (args : List String) : IO UInt32 := do
   let biscuitBin :=

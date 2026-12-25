@@ -223,6 +223,66 @@ def foldBodyMatches {α : Type}
                 | .cont next  => tryCands more next
       tryCands predCands acc
 
+/-! ### Wall-Clock Deadline-Enforced `IO` Evaluation Helpers -/
+
+abbrev WorldIOM := ExceptT RunError (StateT UInt64 IO)
+
+def checkDeadlineIO (deadlineNs : Nat) : WorldIOM Unit := do
+  if (← IO.monoNanosNow) ≥ deadlineNs then
+    throw .timeout
+
+def tickWorldStepIO (maxSteps : Option UInt64) (deadlineNs : Nat) : WorldIOM Unit := do
+  checkDeadlineIO deadlineNs
+  let s ← get
+  let s' := s + 1
+  set s'
+  match maxSteps with
+  | some limit =>
+      if s' > limit then
+        throw .tooManySteps
+  | none => pure ()
+
+/-- Evaluate all expressions in `exprs` in order with wall-clock deadline checks, short-circuiting on `false`. -/
+def evalRuleExpressionsIO (exprs : List Expression) (bindings : Expr.Bindings)
+    (st : Format.SymbolTable) (ffi : Expr.FfiTable) (maxSteps : Option UInt64)
+    (deadlineNs : Nat) : WorldIOM Bool := do
+  checkDeadlineIO deadlineNs
+  match exprs with
+  | [] => pure true
+  | e :: rest => do
+      let steps ← get
+      let (res, steps') := Expr.evalBoolWithSteps e bindings st ffi maxSteps steps
+      set steps'
+      match res with
+      | .ok true  => evalRuleExpressionsIO rest bindings st ffi maxSteps deadlineNs
+      | .ok false => pure false
+      | .error .tooManySteps => throw .tooManySteps
+      | .error err => throw (.exprError err)
+
+/-- Fold `onMatch` over every body-predicate substitution (depth-first, step-counted, deadline-enforced). -/
+def foldBodyMatchesIO {α : Type}
+    (cands : List (Predicate × List TaggedFact))
+    (bindings : Expr.Bindings) (premiseOrigins : Array Origin)
+    (maxSteps : Option UInt64) (deadlineNs : Nat) (acc : α)
+    (onMatch : Expr.Bindings → Array Origin → α → WorldIOM (MatchControl α)) :
+    WorldIOM (MatchControl α) :=
+  match cands with
+  | [] => onMatch bindings premiseOrigins acc
+  | (pred, predCands) :: rest =>
+      let rec tryCands (cs : List TaggedFact) (cur : α) : WorldIOM (MatchControl α) :=
+        match cs with
+        | [] => pure (.cont cur)
+        | tf :: more => do
+            tickWorldStepIO maxSteps deadlineNs
+            match unifyPredicate pred tf.fact.predicate bindings with
+            | none => tryCands more cur
+            | some bindings' =>
+                let origins' := unionOrigins premiseOrigins tf.origins
+                match ← foldBodyMatchesIO rest bindings' origins' maxSteps deadlineNs cur onMatch with
+                | .stop final => pure (.stop final)
+                | .cont next  => tryCands more next
+      tryCands predCands acc
+
 /-! ### `World` Operations -/
 
 namespace World
@@ -415,6 +475,188 @@ def query (w : World) (q : Rule) (st : Format.SymbolTable)
   match (action.run).run w.steps with
   | (.error err, _) => .error err
   | (.ok facts, steps') => .ok ({ w with steps := steps' }, facts)
+
+/-! ### Wall-Clock Deadline-Enforced `IO` World Operations -/
+
+/-- Run a single rule once over `w.facts` with wall-clock deadline enforcement. -/
+def runSingleRuleIO (w : World) (sr : ScopedRule) (trusted : TrustedOrigins)
+    (st : Format.SymbolTable) (limits : RunLimits) (ffi : Expr.FfiTable)
+    (deadlineNs : Nat) (pending : Array TaggedFact) : WorldIOM (Array TaggedFact) := do
+  checkDeadlineIO deadlineNs
+  let cands := computeCandidates w.facts sr.rule.body trusted
+  let res ← foldBodyMatchesIO cands #[] #[] limits.maxSteps deadlineNs pending fun bindings origins acc => do
+    let ok ← evalRuleExpressionsIO sr.rule.expressions.toList bindings st ffi limits.maxSteps deadlineNs
+    if !ok then
+      pure (.cont acc)
+    else
+      let headFact ← match instantiateHead sr.rule.head bindings with
+        | .ok f    => pure f
+        | .error e => throw (.exprError e)
+      let tf : TaggedFact := {
+        origins := insertOrigin sr.origin origins
+        fact    := headFact
+      }
+      if w.facts.contains tf || acc.contains tf then
+        pure (.cont acc)
+      else if w.facts.size + acc.size >= limits.maxFacts.toNat then
+        throw .tooManyFacts
+      else
+        pure (.cont (acc.push tf))
+  match res with
+  | .cont final | .stop final => pure final
+
+/-- Fixed-point rule closure bounded by `limits` (`maxFacts`, `maxIterations`, `maxSteps`) and wall-clock `deadlineNs`. -/
+def runRulesIO (w : World) (rules : Array ScopedRule) (st : Format.SymbolTable)
+    (blockExternalKeys : Array (Option Crypto.PublicKey) := #[])
+    (limits : RunLimits := {}) (ffi : Expr.FfiTable := {})
+    (deadlineNs : Nat) : IO (Except RunError World) := do
+  if (← IO.monoNanosNow) ≥ deadlineNs then
+    return .error .timeout
+  if w.facts.size > limits.maxFacts.toNat then
+    return .error .tooManyFacts
+  if rules.isEmpty then
+    return .ok w
+  let resolvedRules := rules.map fun sr =>
+    (sr, resolveTrustedOrigins sr.origin sr.rule.scopes sr.blockScopes st.publicKeys blockExternalKeys)
+  let rec iterate (fuel : Nat) (cur : World) : IO (Except RunError World) := do
+    if (← IO.monoNanosNow) ≥ deadlineNs then
+      return .error .timeout
+    match fuel with
+    | 0 => return .error .tooManyIterations
+    | fuel' + 1 =>
+        let stepAction : WorldIOM (Array TaggedFact) :=
+          resolvedRules.foldlM (init := #[]) fun pending (sr, trusted) =>
+            runSingleRuleIO cur sr trusted st limits ffi deadlineNs pending
+        match ← (stepAction.run).run cur.steps with
+        | (.error err, _) => return .error err
+        | (.ok newFacts, steps') =>
+            let next : World := {
+              facts      := cur.facts ++ newFacts
+              iterations := cur.iterations + 1
+              steps      := steps'
+            }
+            if newFacts.isEmpty then
+              return .ok next
+            else
+              iterate fuel' next
+  let remaining :=
+    if w.iterations >= limits.maxIterations then 0
+    else (limits.maxIterations - w.iterations).toNat
+  iterate remaining w
+
+/-- Existential query match with wall-clock deadline enforcement. -/
+def matchQueryOneIO (w : World) (q : Rule) (trusted : TrustedOrigins)
+    (st : Format.SymbolTable) (limits : RunLimits) (ffi : Expr.FfiTable)
+    (deadlineNs : Nat) : WorldIOM Bool := do
+  checkDeadlineIO deadlineNs
+  let cands := computeCandidates w.facts q.body trusted
+  let res ← foldBodyMatchesIO cands #[] #[] limits.maxSteps deadlineNs false fun bindings _ _ => do
+    let ok ← evalRuleExpressionsIO q.expressions.toList bindings st ffi limits.maxSteps deadlineNs
+    if ok then pure (.stop true) else pure (.cont false)
+  match res with
+  | .stop b | .cont b => pure b
+
+/-- Universal query match (`check all`) with wall-clock deadline enforcement. -/
+def matchQueryAllIO (w : World) (q : Rule) (trusted : TrustedOrigins)
+    (st : Format.SymbolTable) (limits : RunLimits) (ffi : Expr.FfiTable)
+    (deadlineNs : Nat) : WorldIOM Bool := do
+  checkDeadlineIO deadlineNs
+  let cands := computeCandidates w.facts q.body trusted
+  -- State: `(sawBodyMatch, allPassed)`
+  let res ← foldBodyMatchesIO cands #[] #[] limits.maxSteps deadlineNs (false, true) fun bindings _ _ => do
+    let ok ← evalRuleExpressionsIO q.expressions.toList bindings st ffi limits.maxSteps deadlineNs
+    if ok then pure (.cont (true, true))
+    else pure (.stop (true, false))
+  match res with
+  | .stop (saw, ok) | .cont (saw, ok) => pure (saw && ok)
+
+/-- Test whether any query in `qs` satisfies `matcher` under resolved scopes (`WorldIOM`). -/
+def matchAnyQueryIO (origin : Origin) (blockScopes : Array Scope)
+    (pkTable : Array Crypto.PublicKey) (blockExternalKeys : Array (Option Crypto.PublicKey))
+    (matcher : Rule → TrustedOrigins → WorldIOM Bool) : List Rule → WorldIOM Bool
+  | [] => pure false
+  | q :: rest => do
+      let trusted := resolveTrustedOrigins origin q.scopes blockScopes pkTable blockExternalKeys
+      if ← matcher q trusted then pure true
+      else matchAnyQueryIO origin blockScopes pkTable blockExternalKeys matcher rest
+
+/-- Evaluate a single `ScopedCheck` (`one`, `all`, `reject`) with wall-clock deadline enforcement. -/
+def evalCheckIO (w : World) (sc : ScopedCheck) (st : Format.SymbolTable)
+    (blockExternalKeys : Array (Option Crypto.PublicKey) := #[])
+    (limits : RunLimits := {}) (ffi : Expr.FfiTable := {})
+    (deadlineNs : Nat) : IO (Except RunError (World × Bool)) := do
+  let run (m : Rule → TrustedOrigins → WorldIOM Bool) : WorldIOM Bool :=
+    matchAnyQueryIO sc.origin sc.blockScopes st.publicKeys blockExternalKeys m sc.check.queries.toList
+  let action : WorldIOM Bool := do
+    checkDeadlineIO deadlineNs
+    match sc.check.kind with
+    | .one    => run (fun q t => matchQueryOneIO w q t st limits ffi deadlineNs)
+    | .all    => run (fun q t => matchQueryAllIO w q t st limits ffi deadlineNs)
+    | .reject => Bool.not <$> run (fun q t => matchQueryOneIO w q t st limits ffi deadlineNs)
+  match ← (action.run).run w.steps with
+  | (.error err, _) => return .error err
+  | (.ok passed, steps') => return .ok ({ w with steps := steps' }, passed)
+
+/-- Evaluate all checks with wall-clock deadline enforcement, collecting every failed `(origin, checkIndex)` pair. -/
+def evalChecksIO (w : World) (checks : Array ScopedCheck) (st : Format.SymbolTable)
+    (blockExternalKeys : Array (Option Crypto.PublicKey) := #[])
+    (limits : RunLimits := {}) (ffi : Expr.FfiTable := {})
+    (deadlineNs : Nat) : IO (Except RunError (World × Array (Origin × Nat))) :=
+  ExceptT.run do
+    checks.foldlM (init := (w, #[])) fun (curW, failed) sc => do
+      let (nextW, passed) ← ExceptT.mk (curW.evalCheckIO sc st blockExternalKeys limits ffi deadlineNs)
+      let failed' := if passed then failed else failed.push (sc.origin, sc.checkIndex)
+      pure (nextW, failed')
+
+/-- Evaluate `Policy` list sequentially with wall-clock deadline enforcement. -/
+def evalPoliciesIO (w : World) (policies : Array Policy) (st : Format.SymbolTable)
+    (authorizerScopes : Array Scope := #[])
+    (blockExternalKeys : Array (Option Crypto.PublicKey) := #[])
+    (limits : RunLimits := {}) (ffi : Expr.FfiTable := {})
+    (deadlineNs : Nat) : IO (Except RunError (World × PolicyOutcome)) := do
+  let action : WorldIOM PolicyOutcome := do
+    checkDeadlineIO deadlineNs
+    let rec loop (idx : Nat) : List Policy → WorldIOM PolicyOutcome
+      | [] => pure .noMatch
+      | pol :: rest => do
+          let matched ← matchAnyQueryIO .authorizer authorizerScopes st.publicKeys blockExternalKeys
+            (fun q t => matchQueryOneIO w q t st limits ffi deadlineNs) pol.queries.toList
+          if matched then
+            match pol.kind with
+            | .allow => pure (.allow idx)
+            | .deny  => pure (.deny idx)
+          else
+            loop (idx + 1) rest
+    loop 0 policies.toList
+  match ← (action.run).run w.steps with
+  | (.error err, _) => return .error err
+  | (.ok outcome, steps') => return .ok ({ w with steps := steps' }, outcome)
+
+/-- Execute a query rule over `w` with wall-clock deadline enforcement, returning all distinct matched head `Fact`s. -/
+def queryIO (w : World) (q : Rule) (st : Format.SymbolTable)
+    (origin : Origin := .authorizer) (blockScopes : Array Scope := #[])
+    (blockExternalKeys : Array (Option Crypto.PublicKey) := #[])
+    (limits : RunLimits := {}) (ffi : Expr.FfiTable := {})
+    (deadlineNs : Nat) : IO (Except RunError (World × Array Fact)) := do
+  let trusted := resolveTrustedOrigins origin q.scopes blockScopes st.publicKeys blockExternalKeys
+  let action : WorldIOM (Array Fact) := do
+    checkDeadlineIO deadlineNs
+    let cands := computeCandidates w.facts q.body trusted
+    let res ← foldBodyMatchesIO cands #[] #[] limits.maxSteps deadlineNs #[] fun bindings _ acc => do
+      let ok ← evalRuleExpressionsIO q.expressions.toList bindings st ffi limits.maxSteps deadlineNs
+      if !ok then
+        pure (.cont acc)
+      else
+        let headFact ← match instantiateHead q.head bindings with
+          | .ok f    => pure f
+          | .error e => throw (.exprError e)
+        let acc' := if acc.contains headFact then acc else acc.push headFact
+        pure (.cont acc')
+    match res with
+    | .cont out | .stop out => pure out
+  match ← (action.run).run w.steps with
+  | (.error err, _) => return .error err
+  | (.ok facts, steps') => return .ok ({ w with steps := steps' }, facts)
 
 end World
 

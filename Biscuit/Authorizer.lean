@@ -386,23 +386,25 @@ private def liftCrypto {m : Type → Type} [Monad m] {α : Type}
 def createToken {m : Type → Type} [Monad m] (suite : SignatureSuite m)
     (rootSk : SecretKey) (authorityCode : String)
     (params : Params := {}) (context : Option String := none)
-    (version : UInt32 := maxBlockVersion) (nextAlg : Algorithm := rootSk.algorithm)
+    (version : Option UInt32 := none) (nextAlg : Algorithm := rootSk.algorithm)
     (sigVersion : UInt32 := 1) (rootKeyId : Option UInt32 := none) :
     m (Except AuthError Token) :=
   ExceptT.run do
     let parsed ← match parseBlock authorityCode SymbolTable.empty params with
       | .ok p    => pure p
       | .error e => throw (.parse e)
-    let blk : Protobuf.Block := {
+    let blk0 : Protobuf.Block := {
       symbols := parsed.symbols.symbols
       context := context
-      version := some version
+      version := none
       facts := parsed.facts
       rules := parsed.rules
       checks := parsed.checks
       scope := parsed.scopes
       publicKeys := parsed.symbols.publicKeys
     }
+    let effVer := version.getD (minVersionForBlock false blk0)
+    let blk := { blk0 with version := some effVer }
     validateBlockVersion 0 false blk
     validateBlockAst 0 blk
     let raw ← liftCrypto (createAuthority suite rootSk (encodeBlock blk) nextAlg sigVersion rootKeyId)
@@ -412,25 +414,29 @@ def createToken {m : Type → Type} [Monad m] (suite : SignatureSuite m)
 def attenuateToken {m : Type → Type} [Monad m] (suite : SignatureSuite m)
     (tok : Token) (blockCode : String)
     (params : Params := {}) (context : Option String := none)
-    (version : UInt32 := maxBlockVersion)
+    (version : Option UInt32 := none)
     (nextAlg : Algorithm := tok.raw.lastBlock.nextKey.algorithm)
     (sigVersion : UInt32 := 1) : m (Except AuthError Token) :=
   ExceptT.run do
+    if tok.blocks.size + 1 ≥ UInt32.size then
+      throw (.decode .sizeLimitExceeded)
     let symOff := tok.symbols.currentSymbolOffset
     let pkOff := tok.symbols.currentPublicKeyOffset
     let parsed ← match parseBlock blockCode tok.symbols params with
       | .ok p    => pure p
       | .error e => throw (.parse e)
-    let blk : Protobuf.Block := {
+    let blk0 : Protobuf.Block := {
       symbols := parsed.symbols.splitSymbolsFrom symOff
       context := context
-      version := some version
+      version := none
       facts := parsed.facts
       rules := parsed.rules
       checks := parsed.checks
       scope := parsed.scopes
       publicKeys := parsed.symbols.splitPublicKeysFrom pkOff
     }
+    let effVer := version.getD (minVersionForBlock false blk0)
+    let blk := { blk0 with version := some effVer }
     validateBlockVersion tok.blocks.size false blk
     validateBlockAst tok.blocks.size blk
     let raw' ← liftCrypto (appendBlock suite tok.raw (encodeBlock blk) nextAlg sigVersion)
@@ -451,21 +457,23 @@ def createThirdPartyRequest (tok : Token) : Except AuthError Crypto.ThirdPartyBl
 def createThirdPartyBlock {m : Type → Type} [Monad m] (suite : SignatureSuite m)
     (req : Crypto.ThirdPartyBlockRequest) (externalSk : SecretKey) (blockCode : String)
     (params : Params := {}) (context : Option String := none)
-    (version : UInt32 := maxBlockVersion) : m (Except AuthError ThirdPartyBlockContents) :=
+    (version : Option UInt32 := none) : m (Except AuthError ThirdPartyBlockContents) :=
   ExceptT.run do
     let parsed ← match parseBlock blockCode SymbolTable.empty params with
       | .ok p    => pure p
       | .error e => throw (.parse e)
-    let blk : Protobuf.Block := {
+    let blk0 : Protobuf.Block := {
       symbols := parsed.symbols.symbols
       context := context
-      version := some version
+      version := none
       facts := parsed.facts
       rules := parsed.rules
       checks := parsed.checks
       scope := parsed.scopes
       publicKeys := parsed.symbols.publicKeys
     }
+    let effVer := version.getD (minVersionForBlock true blk0)
+    let blk := { blk0 with version := some effVer }
     validateBlockVersion 1 true blk
     validateBlockAst 1 blk
     liftCrypto (Crypto.createThirdPartyBlock suite req externalSk (encodeBlock blk))
@@ -477,6 +485,8 @@ def appendThirdPartyBlock {m : Type → Type} [Monad m] (suite : SignatureSuite 
     (nextAlg : Algorithm := tok.raw.lastBlock.nextKey.algorithm)
     (decodeLimits : DecodeLimits := {}) : m (Except AuthError Token) :=
   ExceptT.run do
+    if tok.blocks.size + 1 ≥ UInt32.size then
+      throw (.decode .sizeLimitExceeded)
     let blk ← match decodeBlock contents.payload decodeLimits with
       | .ok b    => pure b
       | .error e => throw (.decode e)
@@ -662,6 +672,87 @@ def queryCode (auth : Authorizer) (ruleCode : String) (params : Params := {}) :
     | .ok pair => pure pair
     | .error e => throw (.parse e)
   ({ auth with symbols := st' }).query rule
+
+/-- Run bounded fixed-point rule closure with wall-clock timeout enforcement,
+    accumulating elapsed nanoseconds into `executionTime`. -/
+def runIO (auth : Authorizer) : IO (Except AuthError Authorizer) := do
+  let startNs ← IO.monoNanosNow
+  let deadlineNs := startNs + auth.limits.maxTimeMs.toNat * 1000000
+  let w0 := auth.initWorld
+  let extKeys := auth.blockExternalKeys
+  match ← w0.runRulesIO auth.allScopedRules auth.symbols extKeys auth.limits auth.ffi deadlineNs with
+  | .error e => return .error (.datalog e)
+  | .ok w1   =>
+      let endNs ← IO.monoNanosNow
+      return .ok {
+        auth with
+        world := w1
+        worldConverged := true
+        executionTime := auth.executionTime + (endNs - startNs).toUInt64
+      }
+
+/-- Execute the full authorization pipeline with wall-clock timeout enforcement,
+    accumulating elapsed nanoseconds into `executionTime`. -/
+def evaluateIO (auth : Authorizer) : IO (Authorizer × AuthDecision) := do
+  let startNs ← IO.monoNanosNow
+  let deadlineNs := startNs + auth.limits.maxTimeMs.toNat * 1000000
+  let finish (a : Authorizer) (dec : AuthDecision) : IO (Authorizer × AuthDecision) := do
+    let endNs ← IO.monoNanosNow
+    return ({ a with executionTime := auth.executionTime + (endNs - startNs).toUInt64 }, dec)
+  let extKeys := auth.blockExternalKeys
+  let runRes ←
+    if auth.worldConverged then pure (.ok auth.world)
+    else auth.initWorld.runRulesIO auth.allScopedRules auth.symbols extKeys auth.limits auth.ffi deadlineNs
+  match runRes with
+  | .error e => finish { auth with world := auth.initWorld, worldConverged := false } (.deny (.datalog e))
+  | .ok w1 =>
+      let checks := auth.allScopedChecks
+      match ← w1.evalChecksIO checks auth.symbols extKeys auth.limits auth.ffi deadlineNs with
+      | .error e => finish { auth with world := w1, worldConverged := true } (.deny (.datalog e))
+      | .ok (w2, failedIds) =>
+          let failedChecks := failedIds.map fun (orig, idx) =>
+            { origin := orig, checkIndex := idx, check := auth.lookupCheck orig idx }
+          match ← w2.evalPoliciesIO auth.policies auth.symbols auth.scopes extKeys auth.limits auth.ffi deadlineNs with
+          | .error e => finish { auth with world := w2, worldConverged := true } (.deny (.datalog e))
+          | .ok (w3, outcome) =>
+              let auth' := { auth with world := w3, worldConverged := true }
+              match outcome with
+              | .allow idx =>
+                  if failedChecks.isEmpty then finish auth' (.allow idx)
+                  else finish auth' (.deny (.unauthorized (.allow idx) failedChecks))
+              | .deny idx =>
+                  finish auth' (.deny (.unauthorized (.deny idx) failedChecks))
+              | .noMatch =>
+                  finish auth' (.deny (.noMatchingPolicy failedChecks))
+
+/-- Evaluate authorization with wall-clock timeout enforcement and return the `AuthDecision`. -/
+def authorizeIO (auth : Authorizer) : IO AuthDecision :=
+  Prod.snd <$> auth.evaluateIO
+
+/-- Execute a query rule against the authorizer world with wall-clock timeout enforcement. -/
+def queryIO (auth : Authorizer) (rule : Rule) : IO (Except AuthError (Array Fact)) := do
+  let startNs ← IO.monoNanosNow
+  let deadlineNs := startNs + auth.limits.maxTimeMs.toNat * 1000000
+  let extKeys := auth.blockExternalKeys
+  let wRes ←
+    if !auth.worldConverged then
+      auth.initWorld.runRulesIO auth.allScopedRules auth.symbols extKeys auth.limits auth.ffi deadlineNs
+    else
+      pure (.ok auth.world)
+  match wRes with
+  | .error e => return .error (.datalog e)
+  | .ok w1 =>
+      match ← w1.queryIO rule auth.symbols .authorizer auth.scopes extKeys auth.limits auth.ffi deadlineNs with
+      | .error e       => return .error (.datalog e)
+      | .ok (_, facts) => return .ok facts
+
+/-- Parse and execute a Datalog query rule string with wall-clock timeout enforcement. -/
+def queryCodeIO (auth : Authorizer) (ruleCode : String) (params : Params := {}) :
+    IO (Except AuthError (Array Fact)) := do
+  let (rule, st') ← match parseRule ruleCode auth.symbols params with
+    | .ok pair => pure pair
+    | .error e => return .error (.parse e)
+  ({ auth with symbols := st' }).queryIO rule
 
 /-! ### `AuthorizerPolicies` Serialization -/
 
@@ -879,5 +970,30 @@ def authorize {m : Type → Type} [Monad m] (suite : SignatureSuite m)
   match authorizeWithState suite rootPk tokenBytes authorizerCode params limits ffi allowSealed decodeLimits with
   | .ok (_, dec) => dec
   | .error e     => .deny e
+
+/-- One-shot convenience helper with wall-clock timeout enforcement, returning updated `Authorizer` and decision. -/
+def authorizeWithStateIO {m : Type → Type} [Monad m] (suite : SignatureSuite m)
+    (rootPk : PublicKey) (tokenBytes : ByteArray) (authorizerCode : String)
+    (params : Params := {}) (limits : RunLimits := RunLimits.specDefault)
+    (ffi : Expr.FfiTable := {}) (allowSealed : Bool := true)
+    (decodeLimits : DecodeLimits := {}) : IO (Except AuthError (Authorizer × AuthDecision)) := do
+  let setup : Except AuthError Authorizer := do
+    let tok ← parseToken suite rootPk tokenBytes allowSealed decodeLimits
+    let auth := (Authorizer.empty.withLimits limits).withFfi ffi
+    let auth ← auth.addToken tok
+    auth.addCode authorizerCode params
+  match setup with
+  | .error e => return .error e
+  | .ok auth => return .ok (← auth.evaluateIO)
+
+/-- One-shot convenience helper with wall-clock timeout enforcement returning only the `AuthDecision`. -/
+def authorizeIO {m : Type → Type} [Monad m] (suite : SignatureSuite m)
+    (rootPk : PublicKey) (tokenBytes : ByteArray) (authorizerCode : String)
+    (params : Params := {}) (limits : RunLimits := RunLimits.specDefault)
+    (ffi : Expr.FfiTable := {}) (allowSealed : Bool := true)
+    (decodeLimits : DecodeLimits := {}) : IO AuthDecision := do
+  match ← authorizeWithStateIO suite rootPk tokenBytes authorizerCode params limits ffi allowSealed decodeLimits with
+  | .ok (_, dec) => return dec
+  | .error e     => return .deny e
 
 end Biscuit
