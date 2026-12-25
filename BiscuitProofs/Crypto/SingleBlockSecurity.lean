@@ -311,6 +311,213 @@ theorem third_party_non_transplantable
       (h : @decide _ inst = false) => @of_decide_eq_false _ inst h hmem') _ hq_false
   simp [g, hps, hext, hnotQ, hev]
 
+/-- Guarded external issuer oracle: signs `externalPayloadV1 d ps` only when `allow3P (d, ps) = true`;
+    otherwise returns `ByteArray.empty` without touching `extSk`. -/
+def guardedThirdPartyIssuerImpl (S : DeterministicSuite unifSpec) (extAlg : Algorithm)
+    (extPk extSk : ByteArray) (allow3P : ByteArray × Signature → Bool) :
+    QueryImpl ThirdPartyOracleSpec ProbComp where
+  toFun q :=
+    if allow3P q then (S.algOf extAlg).sign extPk extSk (Payload.externalPayloadV1 q.1 q.2)
+    else pure ByteArray.empty
+
+/-- Translate each `allow3P`-accepted third-party query `(d, ps)` into `signQuery (externalPayloadV1 d ps)`;
+    rejected queries return `ByteArray.empty` locally. -/
+def guardedThirdPartyTranslateImpl (allow3P : ByteArray × Signature → Bool) :
+    QueryImpl ThirdPartyOracleSpec (OracleComp (unifSpec + (ByteArray →ₒ ByteArray))) where
+  toFun q :=
+    if allow3P q then signQuery (Payload.externalPayloadV1 q.1 q.2)
+    else pure ByteArray.empty
+
+/-- Running `guardedThirdPartyTranslateImpl` under `runWithSigningOracle` matches
+    `runWithLoggedOracle (guardedThirdPartyIssuerImpl ...)`, logging only `allow3P`-accepted queries. -/
+theorem runWithSigningOracle_translateGuardedThirdParty
+    (S : DeterministicSuite unifSpec) (extAlg : Algorithm) (extPk extSk : ByteArray)
+    (allow3P : ByteArray × Signature → Bool)
+    {α : Type} (oa : OracleComp (unifSpec + ThirdPartyOracleSpec) α) :
+    (S.algOf extAlg).runWithSigningOracle extPk extSk
+      (simulateQ (unifSpec.passthrough + guardedThirdPartyTranslateImpl allow3P) oa) =
+    (fun (res : α × QueryLog ThirdPartyOracleSpec) =>
+      (res.1, (res.2.filter fun e => allow3P e.1).map
+        fun e => ⟨Payload.externalPayloadV1 e.1.1 e.1.2, e.2⟩)) <$>
+      OracleComp.runWithLoggedOracle (guardedThirdPartyIssuerImpl S extAlg extPk extSk allow3P) oa := by
+  induction oa using OracleComp.inductionOn with
+  | pure a =>
+      simp [OracleComp.runWithLoggedOracle]
+  | query_bind q k ih =>
+      cases q with
+      | inl n =>
+          have hL : (S.algOf extAlg).runWithSigningOracle extPk extSk
+              (simulateQ (unifSpec.passthrough + guardedThirdPartyTranslateImpl allow3P)
+                (liftM (OracleSpec.query (spec := unifSpec + ThirdPartyOracleSpec) (Sum.inl n)))) =
+              (·, []) <$> (liftM (OracleSpec.query (spec := unifSpec) n) : ProbComp (Fin (n + 1))) := by
+            have hstep : simulateQ (unifSpec.passthrough + guardedThirdPartyTranslateImpl allow3P)
+                (liftM (OracleSpec.query (spec := unifSpec + ThirdPartyOracleSpec) (Sum.inl n))) =
+                liftProb (liftM (OracleSpec.query (spec := unifSpec) n) : ProbComp (Fin (n + 1))) := rfl
+            exact (congrArg ((S.algOf extAlg).runWithSigningOracle extPk extSk) hstep).trans
+              (runWithSigningOracle_liftProb extPk extSk _)
+          have hR : (simulateQ (unifSpec.passthrough +
+              (guardedThirdPartyIssuerImpl S extAlg extPk extSk allow3P).withLogging)
+              (liftM (OracleSpec.query (spec := unifSpec + ThirdPartyOracleSpec) (Sum.inl n)))).run =
+              (·, []) <$> (liftM (OracleSpec.query (spec := unifSpec) n) : ProbComp (Fin (n + 1))) := rfl
+          simp only [simulateQ_bind, runWithSigningOracle_bind, hL,
+            OracleComp.runWithLoggedOracle, WriterT.run_bind] at ih ⊢
+          rw [hR]
+          simp only [ih, map_eq_bind_pure_comp, Function.comp_def, bind_assoc, pure_bind, List.nil_append]
+      | inr req =>
+          cases hallow : allow3P req with
+          | false =>
+              have hL : (S.algOf extAlg).runWithSigningOracle extPk extSk
+                  (simulateQ (unifSpec.passthrough + guardedThirdPartyTranslateImpl allow3P)
+                    (liftM (OracleSpec.query (spec := unifSpec + ThirdPartyOracleSpec) (Sum.inr req)))) =
+                  pure (ByteArray.empty, []) := by
+                simp [guardedThirdPartyTranslateImpl, hallow, simulateQ_query]
+              have hR : (simulateQ (unifSpec.passthrough +
+                  (guardedThirdPartyIssuerImpl S extAlg extPk extSk allow3P).withLogging)
+                  (liftM (OracleSpec.query (spec := unifSpec + ThirdPartyOracleSpec) (Sum.inr req)))).run =
+                  pure (ByteArray.empty, [⟨req, ByteArray.empty⟩]) := by
+                simp [guardedThirdPartyIssuerImpl, hallow, simulateQ_query,
+                  QueryImpl.withLogging_apply, WriterT.run_bind]
+              simp only [simulateQ_bind, runWithSigningOracle_bind, hL, ih,
+                OracleComp.runWithLoggedOracle, WriterT.run_bind]
+              rw [hR]
+              simp [map_eq_bind_pure_comp, hallow]
+          | true =>
+              have hL : (S.algOf extAlg).runWithSigningOracle extPk extSk
+                  (simulateQ (unifSpec.passthrough + guardedThirdPartyTranslateImpl allow3P)
+                    (liftM (OracleSpec.query (spec := unifSpec + ThirdPartyOracleSpec) (Sum.inr req)))) = (do
+                  let σ ← (S.algOf extAlg).sign extPk extSk (Payload.externalPayloadV1 req.1 req.2)
+                  pure (σ, [⟨Payload.externalPayloadV1 req.1 req.2, σ⟩])) := by
+                simp [guardedThirdPartyTranslateImpl, hallow, simulateQ_query]
+              have hR : (simulateQ (unifSpec.passthrough +
+                  (guardedThirdPartyIssuerImpl S extAlg extPk extSk allow3P).withLogging)
+                  (liftM (OracleSpec.query (spec := unifSpec + ThirdPartyOracleSpec) (Sum.inr req)))).run = (do
+                  let σ ← (S.algOf extAlg).sign extPk extSk (Payload.externalPayloadV1 req.1 req.2)
+                  pure (σ, [⟨req, σ⟩])) := by
+                simp [guardedThirdPartyIssuerImpl, hallow, simulateQ_query,
+                  QueryImpl.withLogging_apply, WriterT.run_bind]
+              simp only [simulateQ_bind, runWithSigningOracle_bind, hL, ih,
+                OracleComp.runWithLoggedOracle, WriterT.run_bind]
+              rw [hR]
+              simp [map_eq_bind_pure_comp, hallow]
+
+/-- One-sided winning condition for transplanting/forging a third-party block under `extPk`
+    against a guarded oracle: requires `\0PREVSIG` delimiter-freeness and no leading-zero extension
+    only against `allow3P`-accepted oracle queries (no `NoSublist` hypothesis on the adversary block). -/
+noncomputable def thirdPartyTransplantOneSidedWin (S : DeterministicSuite unifSpec) (extAlg : Algorithm)
+    (extPk : ByteArray) (allow3P : ByteArray × Signature → Bool)
+    (rootPk : PublicKey) (tok : RawToken) (blkIdx : Nat)
+    (log : QueryLog ThirdPartyOracleSpec) : Bool :=
+  decide (verifyChain S.toSignatureSuite rootPk tok true = .ok () ∧
+    1 ≤ blkIdx ∧ blkIdx ≤ tok.blocks.size ∧
+    (∃ ext, (blockAt tok blkIdx).externalSignature = some ext ∧
+      ext.publicKey = ⟨extAlg, extPk⟩) ∧
+    (∀ e ∈ log, allow3P e.1 = true →
+      NoSublist (tagPrefixList "PREVSIG") e.1.1.data.toList ∧
+      ∀ rest, (blockAt tok blkIdx).block.data.toList ≠ e.1.1.data.toList ++ 0 :: rest) ∧
+    (∀ ps, prevSigAt tok blkIdx = some ps →
+      ∀ e ∈ log, allow3P e.1 = true → e.1 ≠ ((blockAt tok blkIdx).block, ps)))
+
+/-- Guarded third-party non-transplantability experiment. -/
+noncomputable def guardedThirdPartyTransplantExperiment (S : DeterministicSuite unifSpec)
+    (extAlg : Algorithm) (allow3P : ByteArray × Signature → Bool)
+    (adv : ThirdPartyAdversary) : ProbComp Bool := do
+  let (extPk, extSk) ← (S.algOf extAlg).keygen
+  let ((rootPk, tok, blkIdx), log) ←
+    OracleComp.runWithLoggedOracle (guardedThirdPartyIssuerImpl S extAlg extPk extSk allow3P)
+      (adv.main extPk)
+  pure (thirdPartyTransplantOneSidedWin S extAlg extPk allow3P rootPk tok blkIdx log)
+
+/-- Guarded third-party non-transplantability advantage. -/
+noncomputable def guardedThirdPartyTransplantAdvantage (S : DeterministicSuite unifSpec)
+    (extAlg : Algorithm) (allow3P : ByteArray × Signature → Bool)
+    (adv : ThirdPartyAdversary) : ℝ≥0∞ :=
+  ProbCompRuntime.probComp.evalDist
+    (guardedThirdPartyTransplantExperiment S extAlg allow3P adv) {true}
+
+/-- Explicit black-box EUF-CMA reduction for the guarded third-party oracle. -/
+def guardedThirdPartyReduction (S : DeterministicSuite unifSpec) (extAlg : Algorithm)
+    (allow3P : ByteArray × Signature → Bool) (adv : ThirdPartyAdversary) :
+    SignatureAlg.UnforgeableAdversary (S.algOf extAlg) where
+  main extPk := do
+    let (_, tok, blkIdx) ←
+      simulateQ (unifSpec.passthrough + guardedThirdPartyTranslateImpl allow3P) (adv.main extPk)
+    let blk := blockAt tok blkIdx
+    let msg := match prevSigAt tok blkIdx with
+      | some ps => Payload.externalPayloadV1 blk.block ps
+      | none    => ByteArray.empty
+    let sig := match blk.externalSignature with
+      | some ext => ext.signature
+      | none     => ByteArray.empty
+    pure (msg, sig)
+
+/-- **One-Sided Third-Party Non-Transplantability**: against a guarded third-party signing oracle,
+    transplanting or forging an `ExternalSignature` reduces directly to EUF-CMA under `external_pk`
+    using `externalPayloadV1_injective_one_sided`, with no delimiter-freeness requirement on the
+    adversary's forged block bytes. -/
+theorem third_party_non_transplantable_one_sided
+    (S : DeterministicSuite unifSpec) (extAlg : Algorithm)
+    (allow3P : ByteArray × Signature → Bool) (adv : ThirdPartyAdversary) :
+    guardedThirdPartyTransplantAdvantage S extAlg allow3P adv ≤
+      SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+        (guardedThirdPartyReduction S extAlg allow3P adv) := by
+  let joint : ProbComp (ByteArray × PublicKey × RawToken × Nat × QueryLog ThirdPartyOracleSpec) := do
+    let (extPk, extSk) ← (S.algOf extAlg).keygen
+    let ((rootPk, tok, blkIdx), log) ←
+      OracleComp.runWithLoggedOracle (guardedThirdPartyIssuerImpl S extAlg extPk extSk allow3P)
+        (adv.main extPk)
+    pure (extPk, rootPk, tok, blkIdx, log)
+  let f : ByteArray × PublicKey × RawToken × Nat × QueryLog ThirdPartyOracleSpec → Bool :=
+    fun t => thirdPartyTransplantOneSidedWin S extAlg t.1 allow3P t.2.1 t.2.2.1 t.2.2.2.1 t.2.2.2.2
+  let g : ByteArray × PublicKey × RawToken × Nat × QueryLog ThirdPartyOracleSpec → Bool := fun t =>
+    let tok := t.2.2.1
+    let blkIdx := t.2.2.2.1
+    let blk := blockAt tok blkIdx
+    let msg := match prevSigAt tok blkIdx with
+      | some ps => Payload.externalPayloadV1 blk.block ps
+      | none    => ByteArray.empty
+    let sig := match blk.externalSignature with
+      | some ext => ext.signature
+      | none     => ByteArray.empty
+    let mappedLog : QueryLog (ByteArray →ₒ ByteArray) :=
+      (t.2.2.2.2.filter fun e => allow3P e.1).map
+        fun e => ⟨Payload.externalPayloadV1 e.1.1 e.1.2, e.2⟩
+    !QueryLog.wasQueried mappedLog msg && S.verifyFn extAlg t.1 msg sig
+  refine probComp_evalDist_le_of_joint _ _ joint f g
+    (by congr 1; simp [guardedThirdPartyTransplantExperiment, joint, f])
+    (by
+      congr 1
+      unfold SignatureAlg.unforgeableExperiment guardedThirdPartyReduction
+      simp only [runWithSigningOracle_bind, runWithSigningOracle_translateGuardedThirdParty,
+        runWithSigningOracle_pure, S.verify_eq, map_eq_bind_pure_comp, Function.comp_def,
+        bind_assoc, pure_bind, List.append_nil, joint, g]
+      convert rfl) ?_
+  rintro ⟨extPk, rootPk, tok, blkIdx, log⟩ _ hf
+  have hwin : verifyChain S.toSignatureSuite rootPk tok true = .ok () ∧
+      1 ≤ blkIdx ∧ blkIdx ≤ tok.blocks.size ∧
+      (∃ ext, (blockAt tok blkIdx).externalSignature = some ext ∧ ext.publicKey = ⟨extAlg, extPk⟩) ∧
+      (∀ e ∈ log, allow3P e.1 = true →
+        NoSublist (tagPrefixList "PREVSIG") e.1.1.data.toList ∧
+        ∀ rest, (blockAt tok blkIdx).block.data.toList ≠ e.1.1.data.toList ++ 0 :: rest) ∧
+      (∀ ps, prevSigAt tok blkIdx = some ps →
+        ∀ e ∈ log, allow3P e.1 = true → e.1 ≠ ((blockAt tok blkIdx).block, ps)) := by
+    simpa [f, thirdPartyTransplantOneSidedWin] using hf
+  obtain ⟨hver, hge1, hle, ⟨ext, hext, hextPk⟩, hlogProp, hfresh⟩ := hwin
+  have hvalid := (verifyChain_ok_iff S rootPk tok true).mp hver
+  obtain ⟨ps, hps, hev⟩ := hvalid.2.2.1 blkIdx hge1 hle ext hext
+  rw [hextPk] at hev
+  have hnotQ : QueryLog.wasQueried
+      ((log.filter fun e => allow3P e.1).map (fun e => (⟨Payload.externalPayloadV1 e.1.1 e.1.2, e.2⟩ :
+        (t : (ByteArray →ₒ ByteArray).Domain) × (ByteArray →ₒ ByteArray).Range t)))
+      (Payload.externalPayloadV1 (blockAt tok blkIdx).block ps) = false := by
+    rw [QueryLog.wasQueried_eq_decide_mem_map_fst, decide_eq_false_iff_not]
+    intro hmem
+    simp only [List.mem_map, List.mem_filter] at hmem
+    obtain ⟨_, ⟨e, ⟨he_log, he_allow⟩, rfl⟩, heq_msg⟩ := hmem
+    obtain ⟨hns, hnoZ⟩ := hlogProp e he_log he_allow
+    obtain ⟨hd, hp⟩ := externalPayloadV1_injective_one_sided hns hnoZ heq_msg.symm
+    exact hfresh ps hps e he_log he_allow (by cases e with | mk q σ => cases q; simp at hd hp; subst hd; subst hp; rfl)
+  simp [g, hps, hext, hnotQ, hev]
+
 /-! ## 3. Attenuation Non-Stripping (`attenuation_non_stripping`) -/
 
 /-- Replace `prefixTok.lastBlock.nextKey` with `⟨alg, pk⟩` and append block `i = prefixTok.blocks.size + 1`. -/
