@@ -567,15 +567,106 @@ theorem parseToken_authority_block {ι : Type} {spec : OracleSpec ι}
                               rw [hsuf, Array.toList_append]
                               simp [Array.mkEmpty]
 
+private theorem parseSignedBlocksLoop_decode (decodeLimits : DecodeLimits) :
+    ∀ (sbs : List SignedBlock) (i : Nat) (tokenSt : SymbolTable) (acc : Array Protobuf.Block)
+      (outSt : SymbolTable) (outBlks : Array Protobuf.Block),
+      parseSignedBlocksLoop decodeLimits i sbs tokenSt acc = .ok (outSt, outBlks) →
+      ∃ (hsz : outBlks.size = acc.size + sbs.length),
+      (∀ j (hj : j < acc.size), outBlks[j]'(by omega) = acc[j]'hj) ∧
+      (∀ k (hk : k < sbs.length),
+        decodeBlock (sbs[k]'hk).block decodeLimits = .ok (outBlks[acc.size + k]'(by omega)))
+  | [], _, _, acc, _, _, h => by
+      simp only [parseSignedBlocksLoop, Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+      rcases h with ⟨_, rfl⟩
+      exact ⟨by simp, fun _ _ => rfl, fun k hk => by simp at hk⟩
+  | sb :: rest, i, tokenSt, acc, outSt, outBlks, h => by
+      unfold parseSignedBlocksLoop at h
+      simp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at h
+      cases hdec : decodeBlock sb.block decodeLimits with
+      | error _ => rw [hdec] at h; cases h
+      | ok blk =>
+          rw [hdec] at h; simp only [] at h
+          cases hv : validateBlockVersion i sb.externalSignature.isSome blk with
+          | error _ => rw [hv] at h; cases h
+          | ok _ =>
+              rw [hv] at h; simp only [] at h
+              cases hfb : tokenSt.forBlock sb.externalSignature.isSome blk.symbols blk.publicKeys with
+              | error _ => rw [hfb] at h; cases h
+              | ok pair =>
+                  rw [hfb] at h; simp only [] at h
+                  cases hvs : validateBlockSymbols pair.2 blk with
+                  | error _ => rw [hvs] at h; cases h
+                  | ok _ =>
+                      rw [hvs] at h; simp only [] at h
+                      obtain ⟨hsz, hacc, hrest⟩ := parseSignedBlocksLoop_decode decodeLimits rest (i + 1)
+                        pair.1 (acc.push blk) outSt outBlks h
+                      have hszPush : (acc.push blk).size = acc.size + 1 := Array.size_push blk
+                      refine ⟨by simp only [List.length_cons]; omega, ?_, ?_⟩
+                      · intro j hj
+                        have hlt : j < (acc.push blk).size := by omega
+                        simpa [Array.getElem_push_lt hj] using hacc j hlt
+                      · intro k hk
+                        cases k with
+                        | zero =>
+                            have hlt : acc.size < (acc.push blk).size := by omega
+                            have heq := hacc acc.size hlt
+                            simp only [Array.getElem_push_eq] at heq
+                            simpa [heq] using hdec
+                        | succ k' =>
+                            have hk' : k' < rest.length := by simpa using hk
+                            have hidx : acc.size + (k' + 1) = (acc.push blk).size + k' := by omega
+                            have hres := hrest k' hk'
+                            simpa [hidx] using hres
+
+/-- Every block in a `Token` returned by `Biscuit.parseToken` is decoded directly from the
+    corresponding `SignedBlock` bytes of `tok.raw`. -/
+theorem parseToken_blocks_decode {ι : Type} {spec : OracleSpec ι}
+    (S : DeterministicSuite spec) (rootPk : PublicKey) (bytes : ByteArray)
+    (tok : Token) (allowSealed : Bool) (limits : DecodeLimits)
+    (hparse : Biscuit.parseToken S.toSignatureSuite rootPk bytes allowSealed limits = .ok tok) :
+    ∃ (hsz : tok.blocks.size = 1 + tok.raw.blocks.size),
+    ∀ k (hk : k ≤ tok.raw.blocks.size),
+      decodeBlock (blockAt tok.raw k).block limits = .ok (tok.blocks[k]'(by omega)) := by
+  unfold Biscuit.parseToken at hparse
+  cases hdec : decodeRawToken bytes limits with
+  | error _ => simp [hdec, bind, Except.bind, throw, throwThe, MonadExceptOf.throw] at hparse
+  | ok raw =>
+      simp only [hdec, pure, Except.pure, bind, Except.bind] at hparse
+      cases hver : verifyChain S.toSignatureSuite rootPk raw allowSealed with
+      | error _ => simp [hver, throw, throwThe, MonadExceptOf.throw] at hparse
+      | ok _ =>
+          simp only [hver] at hparse
+          cases hloop : parseSignedBlocksLoop limits 0 (raw.authority :: raw.blocks.toList)
+              SymbolTable.empty (Array.mkEmpty (1 + raw.blocks.size)) with
+          | error _ => rw [hloop] at hparse; cases hparse
+          | ok res =>
+              rw [hloop] at hparse; cases hparse
+              obtain ⟨hsz, _, hblks⟩ := parseSignedBlocksLoop_decode limits
+                (raw.authority :: raw.blocks.toList) 0 SymbolTable.empty
+                (Array.mkEmpty (1 + raw.blocks.size)) res.1 res.2 hloop
+              have hemp : (Array.mkEmpty (1 + raw.blocks.size) : Array Protobuf.Block).size = 0 := by
+                simp [Array.mkEmpty]
+              refine ⟨by dsimp only; simp only [List.length_cons, Array.length_toList] at hsz; omega,
+                fun k hk => ?_⟩
+              dsimp only at hk ⊢
+              have hkLen : k < (raw.authority :: raw.blocks.toList).length := by simp; omega
+              have hsbEq : (raw.authority :: raw.blocks.toList)[k]'hkLen = blockAt raw k := by
+                cases k with
+                | zero => rfl
+                | succ k' =>
+                    have hk' : k' < raw.blocks.size := by omega
+                    simp [blockAt, Array.getElem?_eq_getElem hk']
+              simpa [hemp, hsbEq] using hblks k hkLen
+
 /-! ### 4a. `RemapM` and `addToken` Append-Only `SymbolTable` Monotonicity -/
 
 private def RemapExtends {α : Type} (m : RemapM α) : Prop :=
-  ∀ dst a dst', m.run dst = .ok (a, dst') → SymbolTableExtends dst dst'
+  ∀ dst a dst', m.run dst = .ok (a, dst') → SymbolTableExtendsFull dst dst'
 
 private theorem remapM_pure_extends {α : Type} (a : α) : RemapExtends (pure a) := by
   intro dst _ dst' h
   simp only [pure, StateT.pure, Except.pure, StateT.run, Except.ok.injEq, Prod.mk.injEq] at h
-  rw [← h.2]; exact SymbolTableExtends.refl _
+  rw [← h.2]; exact SymbolTableExtendsFull.refl _
 
 private theorem remapM_bind_extends {α β : Type} {m : RemapM α} {f : α → RemapM β}
     (hm : RemapExtends m) (hf : ∀ a, RemapExtends (f a)) : RemapExtends (m >>= f) := by
@@ -602,7 +693,7 @@ private theorem remapM_arrayMapM_extends {α β : Type} (f : α → RemapM β)
   intro dst out dst' h
   rw [Array.mapM_eq_mapM_toList] at h
   suffices hl : ∀ (l : List α) (st st' : SymbolTable) (bs : List β),
-      (l.mapM f).run st = .ok (bs, st') → SymbolTableExtends st st' by
+      (l.mapM f).run st = .ok (bs, st') → SymbolTableExtendsFull st st' by
     simp only [Functor.map, StateT.map, StateT.run, bind, Except.bind, pure, Except.pure] at h
     cases h1 : (xs.toList.mapM f) dst with
     | error _ => rw [h1] at h; cases h
@@ -629,7 +720,7 @@ private theorem remapSym_extends (src : SymbolTable) (idx : UInt64) :
       simp only [hr, bind, StateT.bind, StateT.run, Except.bind, pure, StateT.pure, Except.pure,
         get, set, getThe, MonadStateOf.get, MonadStateOf.set, StateT.get, StateT.set,
         Except.ok.injEq, Prod.mk.injEq] at h
-      rw [← h.2]; exact SymbolTableExtends.intern dst s
+      rw [← h.2]; exact SymbolTableExtendsFull.intern dst s
 
 private theorem remapVar_extends (src : SymbolTable) (id : UInt32) :
     RemapExtends (remapVar src id) := by
@@ -640,14 +731,14 @@ private theorem remapVar_extends (src : SymbolTable) (id : UInt32) :
       simp only [hr] at h
       split at h
       · simp only [pure, StateT.pure, Except.pure, StateT.run, Except.ok.injEq, Prod.mk.injEq] at h
-        rw [← h.2]; exact SymbolTableExtends.refl _
+        rw [← h.2]; exact SymbolTableExtendsFull.refl _
       · simp only [throw, throwThe, MonadExceptOf.throw, StateT.run] at h
         cases h
   | some s =>
       simp only [hr, bind, StateT.bind, StateT.run, Except.bind, pure, StateT.pure, Except.pure,
         get, set, getThe, MonadStateOf.get, MonadStateOf.set, StateT.get, StateT.set,
         Except.ok.injEq, Prod.mk.injEq] at h
-      rw [← h.2]; exact SymbolTableExtends.intern dst s
+      rw [← h.2]; exact SymbolTableExtendsFull.intern dst s
 
 private theorem remapPublicKeyIdx_extends (src : SymbolTable) (pkIdx : Int64) :
     RemapExtends (remapPublicKeyIdx src pkIdx) := by
@@ -666,12 +757,7 @@ private theorem remapPublicKeyIdx_extends (src : SymbolTable) (pkIdx : Int64) :
         simp only [hr, pure, bind, StateT.pure, Except.pure, StateT.bind, Except.bind,
           get, set, getThe, MonadStateOf.get, MonadStateOf.set,
           StateT.get, StateT.set, Except.ok.injEq, Prod.mk.injEq] at h
-        rw [← h.2]
-        intro idx s hres
-        unfold SymbolTable.internPublicKey
-        cases dst.indexOfPublicKey? pk with
-        | some _ => exact hres
-        | none => exact hres
+        rw [← h.2]; exact SymbolTableExtendsFull.internPublicKey dst pk
 
 private theorem remapScope_extends (src : SymbolTable) (s : Scope) :
     RemapExtends (remapScope src s) := by
@@ -781,10 +867,36 @@ private theorem remapBlock_extends (src : SymbolTable) (blk : Protobuf.Block)
         remapM_bind_extends (remapM_arrayMapM_extends (remapScope src) (remapScope_extends src) blk.scope) fun _ =>
           remapM_pure_extends _
 
+private theorem remapBlock_externalKey (src : SymbolTable) (blk : Protobuf.Block)
+    (extKey : Option PublicKey) (dst dst' : SymbolTable) (lb : LoadedBlock)
+    (h : (remapBlock src blk extKey).run dst = .ok (lb, dst')) :
+    lb.externalKey = extKey := by
+  unfold remapBlock at h
+  simp only [Bind.bind, StateT.bind, StateT.run, Except.bind, Pure.pure, StateT.pure,
+    Except.pure] at h
+  cases h1 : (blk.facts.mapM (remapFact src)) dst with
+  | error _ => rw [h1] at h; cases h
+  | ok r1 =>
+      rw [h1] at h; dsimp only at h
+      cases h2 : (blk.rules.mapM (remapRule src)) r1.2 with
+      | error _ => rw [h2] at h; cases h
+      | ok r2 =>
+          rw [h2] at h; dsimp only at h
+          cases h3 : (blk.checks.mapM (remapCheck src)) r2.2 with
+          | error _ => rw [h3] at h; cases h
+          | ok r3 =>
+              rw [h3] at h; dsimp only at h
+              cases h4 : (blk.scope.mapM (remapScope src)) r3.2 with
+              | error _ => rw [h4] at h; cases h
+              | ok r4 =>
+                  rw [h4] at h
+                  simp only [Except.ok.injEq, Prod.mk.injEq] at h
+                  rw [← h.1]
+
 private theorem addTokenBlockStep_extends (i : Nat) (blk : Protobuf.Block)
     (extKey : Option PublicKey) (tokenSt dstSt tokenSt' dstSt' : SymbolTable) (lb : LoadedBlock)
     (h : Authorizer.addTokenBlockStep i blk extKey tokenSt dstSt = .ok (tokenSt', dstSt', lb)) :
-    SymbolTableExtends dstSt dstSt' := by
+    SymbolTableExtendsFull dstSt dstSt' ∧ lb.externalKey = extKey := by
   unfold Authorizer.addTokenBlockStep at h
   simp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at h
   cases hfb : tokenSt.forBlock extKey.isSome blk.symbols blk.publicKeys with
@@ -800,32 +912,33 @@ private theorem addTokenBlockStep_extends (i : Nat) (blk : Protobuf.Block)
           | ok res =>
               rw [hrm] at h
               simp only [Except.ok.injEq, Prod.mk.injEq] at h
-              rw [← h.2.1]
-              exact remapBlock_extends pair.2 blk extKey dstSt res.1 res.2 hrm
+              rw [← h.2.1, ← h.2.2]
+              exact ⟨remapBlock_extends pair.2 blk extKey dstSt res.1 res.2 hrm,
+                remapBlock_externalKey pair.2 blk extKey dstSt res.2 res.1 hrm⟩
 
 private theorem addTokenBlocksLoop_extends :
     ∀ (blks : List Protobuf.Block) (sbs : List SignedBlock) (i : Nat)
       (tokenSt dstSt : SymbolTable) (acc : Array LoadedBlock)
       (dstSt' : SymbolTable) (out : Array LoadedBlock),
       Authorizer.addTokenBlocksLoop i blks sbs tokenSt dstSt acc = .ok (dstSt', out) →
-      SymbolTableExtends dstSt dstSt' ∧ ∃ suffix : Array LoadedBlock, out = acc ++ suffix
+      SymbolTableExtendsFull dstSt dstSt' ∧ ∃ suffix : Array LoadedBlock, out = acc ++ suffix
   | [], _, _, _, dstSt, acc, dstSt', out, h => by
       simp only [Authorizer.addTokenBlocksLoop, Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
       rcases h with ⟨rfl, rfl⟩
-      exact ⟨SymbolTableExtends.refl _, #[], by simp⟩
+      exact ⟨SymbolTableExtendsFull.refl _, #[], by simp⟩
   | blk :: restBlks, sbs, i, tokenSt, dstSt, acc, dstSt', out, h => by
       have hstep : ∀ (extKey : Option PublicKey) (restSbs : List SignedBlock),
           (do
             let (nextTokenSt, dstSt1, remapped) ← Authorizer.addTokenBlockStep i blk extKey tokenSt dstSt
             Authorizer.addTokenBlocksLoop (i + 1) restBlks restSbs nextTokenSt dstSt1 (acc.push remapped)) = .ok (dstSt', out) →
-          SymbolTableExtends dstSt dstSt' ∧ ∃ suffix : Array LoadedBlock, out = acc ++ suffix := by
+          SymbolTableExtendsFull dstSt dstSt' ∧ ∃ suffix : Array LoadedBlock, out = acc ++ suffix := by
         intro extKey restSbs hs
         simp only [Bind.bind, Except.bind] at hs
         cases hst : Authorizer.addTokenBlockStep i blk extKey tokenSt dstSt with
         | error _ => rw [hst] at hs; cases hs
         | ok res =>
             rw [hst] at hs; dsimp only at hs
-            have hext1 := addTokenBlockStep_extends i blk extKey tokenSt dstSt res.1 res.2.1 res.2.2 hst
+            have hext1 := (addTokenBlockStep_extends i blk extKey tokenSt dstSt res.1 res.2.1 res.2.2 hst).1
             obtain ⟨hext2, suf, hsuf⟩ := addTokenBlocksLoop_extends restBlks restSbs (i + 1)
               res.1 res.2.1 (acc.push res.2.2) dstSt' out hs
             exact ⟨hext1.trans hext2, #[res.2.2] ++ suf, by rw [hsuf]; exact Array.ext' (by simp)⟩
@@ -834,12 +947,124 @@ private theorem addTokenBlocksLoop_extends :
       | nil => exact hstep none [] h
       | cons sb more => exact hstep (sb.externalSignature.map (·.publicKey)) more h
 
+private theorem addTokenBlocksLoop_size_and_extKeys :
+    ∀ (blks : List Protobuf.Block) (sbs : List SignedBlock) (i : Nat)
+      (tokenSt dstSt : SymbolTable) (acc : Array LoadedBlock)
+      (dstSt' : SymbolTable) (out : Array LoadedBlock)
+      (hlen : blks.length = sbs.length),
+      Authorizer.addTokenBlocksLoop i blks sbs tokenSt dstSt acc = .ok (dstSt', out) →
+      ∃ (hsz : out.size = acc.size + blks.length),
+      (∀ j (hj : j < acc.size), out[j]'(by omega) = acc[j]'hj) ∧
+      (∀ k (hk : k < blks.length),
+        (out[acc.size + k]'(by omega)).externalKey =
+          (sbs[k]'(by omega)).externalSignature.map (·.publicKey))
+  | [], sbs, _, _, _, acc, _, out, hlen, h => by
+      simp only [Authorizer.addTokenBlocksLoop, Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+      rcases h with ⟨_, rfl⟩
+      exact ⟨by simp, fun _ _ => rfl, fun k hk => by simp at hk⟩
+  | blk :: restBlks, [], _, _, _, _, _, _, hlen, _ => by simp at hlen
+  | blk :: restBlks, sb :: restSbs, i, tokenSt, dstSt, acc, dstSt', out, hlen, h => by
+      unfold Authorizer.addTokenBlocksLoop at h
+      simp only [Bind.bind, Except.bind] at h
+      cases hst : Authorizer.addTokenBlockStep i blk (sb.externalSignature.map (·.publicKey)) tokenSt dstSt with
+      | error _ => rw [hst] at h; cases h
+      | ok res =>
+          rw [hst] at h; dsimp only at h
+          have hek0 := (addTokenBlockStep_extends i blk (sb.externalSignature.map (·.publicKey))
+            tokenSt dstSt res.1 res.2.1 res.2.2 hst).2
+          have hlen' : restBlks.length = restSbs.length := by simpa using hlen
+          obtain ⟨hsz, hacc, hrest⟩ := addTokenBlocksLoop_size_and_extKeys restBlks restSbs (i + 1)
+            res.1 res.2.1 (acc.push res.2.2) dstSt' out hlen' h
+          have hszPush : (acc.push res.2.2).size = acc.size + 1 := Array.size_push res.2.2
+          refine ⟨by simp only [List.length_cons]; omega, ?_, ?_⟩
+          · intro j hj
+            have hlt : j < (acc.push res.2.2).size := by omega
+            simpa [Array.getElem_push_lt hj] using hacc j hlt
+          · intro k hk
+            cases k with
+            | zero =>
+                have hlt : acc.size < (acc.push res.2.2).size := by omega
+                have heq := hacc acc.size hlt
+                simp only [Array.getElem_push_eq] at heq
+                simpa [heq] using hek0
+            | succ k' =>
+                have hk' : k' < restBlks.length := by simpa using hk
+                have hidx : acc.size + (k' + 1) = (acc.push res.2.2).size + k' := by omega
+                have hres := hrest k' hk'
+                simpa [hidx] using hres
+
+private theorem addTokenBlocksLoop_size_nil :
+    ∀ (blks : List Protobuf.Block) (i : Nat)
+      (tokenSt dstSt : SymbolTable) (acc : Array LoadedBlock)
+      (dstSt' : SymbolTable) (out : Array LoadedBlock),
+      Authorizer.addTokenBlocksLoop i blks [] tokenSt dstSt acc = .ok (dstSt', out) →
+      out.size = acc.size + blks.length
+  | [], _, _, _, acc, _, out, h => by
+      simp only [Authorizer.addTokenBlocksLoop, Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+      rcases h with ⟨_, rfl⟩; simp
+  | blk :: restBlks, i, tokenSt, dstSt, acc, dstSt', out, h => by
+      unfold Authorizer.addTokenBlocksLoop at h
+      simp only [Bind.bind, Except.bind] at h
+      cases hst : Authorizer.addTokenBlockStep i blk none tokenSt dstSt with
+      | error _ => rw [hst] at h; cases h
+      | ok res =>
+          rw [hst] at h; dsimp only at h
+          have hsz := addTokenBlocksLoop_size_nil restBlks (i + 1) res.1 res.2.1
+            (acc.push res.2.2) dstSt' out h
+          simp only [Array.size_push, List.length_cons] at hsz ⊢; omega
+
+private theorem addTokenBlocksLoop_noExt_prefix_split :
+    ∀ (prefixBlks restBlks : List Protobuf.Block) (prefSbs restSbs : List SignedBlock)
+      (i : Nat) (tokenSt dstSt : SymbolTable) (acc : Array LoadedBlock)
+      (dstStH dstSt' : SymbolTable) (outH out' : Array LoadedBlock),
+      prefSbs.length = prefixBlks.length →
+      (∀ sb ∈ prefSbs, sb.externalSignature = none) →
+      Authorizer.addTokenBlocksLoop i prefixBlks [] tokenSt dstSt acc = .ok (dstStH, outH) →
+      Authorizer.addTokenBlocksLoop i (prefixBlks ++ restBlks) (prefSbs ++ restSbs) tokenSt dstSt acc = .ok (dstSt', out') →
+      SymbolTableExtendsFull dstStH dstSt' ∧
+      (∃ suffix : Array LoadedBlock, out' = outH ++ suffix)
+  | [], restBlks, prefSbs, restSbs, i, tokenSt, dstSt, acc, dstStH, dstSt', outH, out', hlen, _, hH, h' => by
+      have hpNil : prefSbs = [] := List.eq_nil_of_length_eq_zero (by simpa using hlen)
+      subst hpNil
+      simp only [Authorizer.addTokenBlocksLoop, Pure.pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hH
+      rcases hH with ⟨rfl, rfl⟩
+      exact addTokenBlocksLoop_extends restBlks restSbs i tokenSt dstSt acc dstSt' out' (by simpa using h')
+  | blk :: pbRest, restBlks, [], _, _, _, _, _, _, _, _, _, hlen, _, _, _ => by simp at hlen
+  | blk :: pbRest, restBlks, sb :: sbRest, restSbs, i, tokenSt, dstSt, acc, dstStH, dstSt', outH, out', hlen, hnoExt, hH, h' => by
+      have hsbNone : sb.externalSignature = none := hnoExt sb (List.mem_cons_self ..)
+      unfold Authorizer.addTokenBlocksLoop at hH h'
+      simp only [List.cons_append, hsbNone, Option.map_none, Bind.bind, Except.bind] at hH h'
+      cases hst : Authorizer.addTokenBlockStep i blk none tokenSt dstSt with
+      | error _ => rw [hst] at hH; cases hH
+      | ok res =>
+          rw [hst] at hH h'; dsimp only at hH h'
+          exact addTokenBlocksLoop_noExt_prefix_split pbRest restBlks sbRest restSbs (i + 1)
+            res.1 res.2.1 (acc.push res.2.2) dstStH dstSt' outH out'
+            (by simpa using hlen) (fun x hx => hnoExt x (List.mem_cons_of_mem _ hx)) hH h'
+
 /-- Loading an honest single-block authority `authBlk` into `auth0`. -/
 def loadAuthorityBlock (auth0 : Authorizer) (authBlk : Protobuf.Block) :
     Except AuthError Authorizer := do
   let (_, dstSt', loaded0) ←
     Authorizer.addTokenBlockStep 0 authBlk none SymbolTable.empty auth0.symbols
   pure { auth0 with symbols := dstSt', tokenBlocks := #[loaded0], world := {}, worldConverged := false }
+
+/-- Loading an honest `(L + 1)`-block first-party prefix `prefixBlks` into `auth0`. -/
+def loadPrefixBlocks (auth0 : Authorizer) (prefixBlks : List Protobuf.Block) :
+    Except AuthError Authorizer := do
+  let (dstSt, loaded) ←
+    Authorizer.addTokenBlocksLoop 0 prefixBlks [] SymbolTable.empty auth0.symbols
+      (Array.mkEmpty prefixBlks.length)
+  pure { auth0 with symbols := dstSt, tokenBlocks := loaded, world := {}, worldConverged := false }
+
+/-- Loading a single-block prefix via `loadPrefixBlocks` equals `loadAuthorityBlock`. -/
+theorem loadPrefixBlocks_singleton_eq (auth0 : Authorizer) (authBlk : Protobuf.Block) :
+    loadPrefixBlocks auth0 [authBlk] = loadAuthorityBlock auth0 authBlk := by
+  unfold loadPrefixBlocks loadAuthorityBlock
+  simp only [Authorizer.addTokenBlocksLoop, Bind.bind, Except.bind, Pure.pure, Except.pure]
+  cases Authorizer.addTokenBlockStep 0 authBlk none SymbolTable.empty auth0.symbols with
+  | error _ => rfl
+  | ok res => dsimp only; simp [Array.mkEmpty]
 
 /-- Any single-block token with `tok.blocks = #[authBlk]` and no authority external signature
     loads identically to `loadAuthorityBlock auth0 authBlk`. -/
@@ -855,6 +1080,111 @@ theorem addToken_singleton_eq (auth0 : Authorizer) (tok : Token) (authBlk : Prot
   | ok res =>
       dsimp only
       simp [Array.mkEmpty]
+
+private theorem addToken_prefix_split (L : Nat) (auth0 authHonest auth' : Authorizer) (tok' : Token)
+    (prefixBlks restBlks : List Protobuf.Block)
+    (hLen : prefixBlks.length = L + 1)
+    (hblks : tok'.blocks.toList = prefixBlks ++ restBlks)
+    (hsize : tok'.blocks.size = 1 + tok'.raw.blocks.size)
+    (hnoExt : ∀ k ≤ L, (blockAt tok'.raw k).externalSignature = none)
+    (hloadHonest : loadPrefixBlocks auth0 prefixBlks = .ok authHonest)
+    (hadd : auth0.addToken tok' = .ok auth') :
+    SymbolTableExtendsFull authHonest.symbols auth'.symbols ∧
+    (∃ attBlocks : Array LoadedBlock, auth'.tokenBlocks = authHonest.tokenBlocks ++ attBlocks) ∧
+    authHonest.tokenBlocks.size = L + 1 ∧
+    ExtKeysExtendsPrefix L authHonest.blockExternalKeys auth'.blockExternalKeys ∧
+    (∀ i (hi : i < auth'.blockExternalKeys.size),
+      auth'.blockExternalKeys[i]'hi = (blockAt tok'.raw i).externalSignature.map (·.publicKey)) ∧
+    auth'.scopes = authHonest.scopes ∧ auth'.facts = authHonest.facts ∧
+    auth'.rules = authHonest.rules ∧ auth'.checks = authHonest.checks ∧
+    auth'.policies = authHonest.policies ∧ auth'.world = authHonest.world ∧
+    auth'.worldConverged = false ∧ authHonest.worldConverged = false ∧
+    auth'.limits = authHonest.limits ∧ auth'.ffi = authHonest.ffi ∧
+    authHonest.limits = auth0.limits ∧ authHonest.world = {} ∧ authHonest.ffi = auth0.ffi := by
+  unfold loadPrefixBlocks at hloadHonest
+  unfold Authorizer.addToken at hadd
+  simp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at hloadHonest hadd
+  cases hloopH : Authorizer.addTokenBlocksLoop 0 prefixBlks [] SymbolTable.empty auth0.symbols
+      (Array.mkEmpty prefixBlks.length) with
+  | error _ => rw [hloopH] at hloadHonest; cases hloadHonest
+  | ok resH =>
+      rw [hloopH] at hloadHonest; simp only [Except.ok.injEq] at hloadHonest
+      subst hloadHonest
+      cases hloop' : Authorizer.addTokenBlocksLoop 0 tok'.blocks.toList
+          (tok'.raw.authority :: tok'.raw.blocks.toList) SymbolTable.empty auth0.symbols
+          (Array.mkEmpty tok'.blocks.size) with
+      | error _ => rw [hloop'] at hadd; cases hadd
+      | ok res' =>
+          rw [hloop'] at hadd; simp only [Except.ok.injEq] at hadd
+          subst hadd
+          let sbs := tok'.raw.authority :: tok'.raw.blocks.toList
+          have hsbsLen : sbs.length = 1 + tok'.raw.blocks.size := by simp [sbs]; omega
+          have hblksLen : tok'.blocks.toList.length = sbs.length := by
+            rw [hsbsLen]; exact hsize
+          have hprefLe : L + 1 ≤ sbs.length := by
+            have : prefixBlks.length ≤ tok'.blocks.toList.length := by
+              rw [hblks, List.length_append]; omega
+            omega
+          let prefSbs := sbs.take (L + 1)
+          let restSbs := sbs.drop (L + 1)
+          have hsbsSplit : sbs = prefSbs ++ restSbs := (List.take_append_drop (L + 1) sbs).symm
+          have hprefSbsLen : prefSbs.length = prefixBlks.length := by
+            rw [List.length_take, Nat.min_eq_left hprefLe, hLen]
+          have hsbAt : ∀ k (hk : k < sbs.length), sbs[k]'hk = blockAt tok'.raw k := by
+            intro k hk
+            cases k with
+            | zero => rfl
+            | succ k' =>
+                have hk' : k' < tok'.raw.blocks.size := by simp [sbs] at hk; omega
+                simp [sbs, blockAt, Array.getElem?_eq_getElem hk']
+          have hprefNoExt : ∀ sb ∈ prefSbs, sb.externalSignature = none := by
+            intro sb hsb
+            obtain ⟨k, hk, rfl⟩ := List.getElem_of_mem hsb
+            have hkLt : k < L + 1 := by
+              rw [List.length_take, Nat.min_eq_left hprefLe] at hk; exact hk
+            have hkSbs : k < sbs.length := by omega
+            have hget : prefSbs[k]'hk = sbs[k]'hkSbs := List.getElem_take
+            rw [hget, hsbAt k hkSbs]
+            exact hnoExt k (by omega)
+          have hempEq : (Array.mkEmpty prefixBlks.length : Array LoadedBlock) =
+              Array.mkEmpty tok'.blocks.size := by simp [Array.mkEmpty]
+          rw [hempEq] at hloopH
+          have hloop'' : Authorizer.addTokenBlocksLoop 0 (prefixBlks ++ restBlks) (prefSbs ++ restSbs)
+              SymbolTable.empty auth0.symbols (Array.mkEmpty tok'.blocks.size) = .ok res' := by
+            rwa [← hblks, ← hsbsSplit]
+          obtain ⟨hext, attBlocks, htbEq⟩ := addTokenBlocksLoop_noExt_prefix_split prefixBlks restBlks
+            prefSbs restSbs 0 SymbolTable.empty auth0.symbols (Array.mkEmpty tok'.blocks.size)
+            resH.1 res'.1 resH.2 res'.2 hprefSbsLen hprefNoExt hloopH hloop''
+          have hszH : resH.2.size = L + 1 := by
+            have := addTokenBlocksLoop_size_nil prefixBlks 0 SymbolTable.empty auth0.symbols
+              (Array.mkEmpty tok'.blocks.size) resH.1 resH.2 hloopH
+            simp only [Array.mkEmpty, hLen] at this
+            simpa using this
+          obtain ⟨hsz', _, hek'⟩ := addTokenBlocksLoop_size_and_extKeys tok'.blocks.toList sbs 0
+            SymbolTable.empty auth0.symbols (Array.mkEmpty tok'.blocks.size) res'.1 res'.2 hblksLen hloop'
+          have hempSz : (Array.mkEmpty tok'.blocks.size : Array LoadedBlock).size = 0 := by
+            simp [Array.mkEmpty]
+          have hextKeys : ExtKeysExtendsPrefix L
+              (Authorizer.blockExternalKeys { auth0 with symbols := resH.1, tokenBlocks := resH.2, world := {}, worldConverged := false })
+              (Authorizer.blockExternalKeys { auth0 with symbols := res'.1, tokenBlocks := res'.2, world := {}, worldConverged := false }) := by
+            unfold Authorizer.blockExternalKeys
+            refine ⟨by simp [hszH], by simp [htbEq, hszH], fun i h1 h2 => ?_⟩
+            simp only [Array.getElem_map, htbEq, Array.size_map] at h1 ⊢
+            rw [Array.getElem_append_left h1]
+          have hekAll : ∀ i (hi : i < (Authorizer.blockExternalKeys
+              { auth0 with symbols := res'.1, tokenBlocks := res'.2, world := {}, worldConverged := false }).size),
+              (Authorizer.blockExternalKeys
+                { auth0 with symbols := res'.1, tokenBlocks := res'.2, world := {}, worldConverged := false })[i]'hi =
+                (blockAt tok'.raw i).externalSignature.map (·.publicKey) := by
+            intro i hi
+            unfold Authorizer.blockExternalKeys at hi ⊢
+            simp only [Array.size_map] at hi
+            have hiLen : i < tok'.blocks.toList.length := by rw [hempSz] at hsz'; omega
+            have hiSbs : i < sbs.length := by omega
+            simp only [Array.getElem_map]
+            simpa [hempSz, hsbAt i hiSbs] using hek' i hiLen
+          exact ⟨hext, ⟨attBlocks, htbEq⟩, hszH, hextKeys, hekAll,
+            rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 private theorem addToken_authority_split (auth0 authHonest auth' : Authorizer) (tok' : Token)
     (authBlk : Protobuf.Block) (restBlks : List Protobuf.Block)
@@ -888,7 +1218,7 @@ private theorem addToken_authority_split (auth0 authHonest auth' : Authorizer) (
           subst hadd
           obtain ⟨hext, suf, hsuf⟩ := addTokenBlocksLoop_extends restBlks tok'.raw.blocks.toList 1
             res0.1 res0.2.1 ((Array.mkEmpty tok'.blocks.size).push res0.2.2) res.1 res.2 hloop
-          refine ⟨hext, ⟨suf, ?_⟩, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+          refine ⟨hext.1, ⟨suf, ?_⟩, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
           rw [hsuf]; simp [Array.mkEmpty]
 
 /-! ### 4b. `Authorizer` Multi-Block Split & `authorize` Characterization -/
@@ -1357,5 +1687,1262 @@ theorem biscuit_end_to_end_authorization_unforgeable
   exact hle.trans hchain
 
 end ComposedEndToEnd
+
+/-! ## 5. Multi-Block Prefix Attenuation, Scope Predicates, & Third-Party Pipeline -/
+
+section PrefixAndThirdParty
+
+open scoped Classical
+
+private theorem foldl_index_snd {α β : Type} (step : α × Nat → β → α × Nat)
+    (hstep : ∀ p b, (step p b).2 = p.2 + 1) :
+    ∀ (l : List β) (p : α × Nat), (l.foldl step p).2 = p.2 + l.length
+  | [], _ => by simp
+  | b :: rest, p => by
+      simp only [List.foldl_cons, List.length_cons]
+      have h := foldl_index_snd step hstep rest (step p b)
+      rw [hstep p b] at h
+      omega
+
+private theorem initWorld_foldl_prefix_attenuation (L : Nat) :
+    ∀ (attBlocks : List LoadedBlock) (w : World) (k : Nat), k ≥ L + 1 →
+      let res := attBlocks.foldl (init := (w, k)) fun (acc, i) blk =>
+        (acc.addFacts (.block i) blk.facts, i + 1)
+      prefixSlice L w.facts = prefixSlice L res.1.facts ∧
+      w.facts.size ≤ res.1.facts.size ∧
+      res.1.steps = w.steps ∧ res.1.iterations = w.iterations
+  | [], w, _, _ => ⟨rfl, Nat.le_refl _, rfl, rfl⟩
+  | blk :: rest, w, k, hk => by
+      dsimp only [List.foldl_cons]
+      have h1 := prefixSlice_addFacts_attenuation L w k hk blk.facts
+      have h2 := initWorld_foldl_prefix_attenuation L rest
+        (w.addFacts (.block k) blk.facts) (k + 1) (by omega)
+      exact ⟨h1.1.symm.trans h2.1, Nat.le_trans h1.2.1 h2.2.1,
+        h2.2.2.1.trans h1.2.2.1, h2.2.2.2.trans h1.2.2.2⟩
+
+private theorem allScopedRules_foldl_prefix_attenuation (L : Nat) :
+    ∀ (attBlocks : List LoadedBlock) (acc : Array ScopedRule) (k : Nat), k ≥ L + 1 →
+      ∃ extra : Array ScopedRule,
+        (attBlocks.foldl (init := (acc, k)) fun (out, i) blk =>
+          let blkRules := blk.rules.map fun r =>
+            { origin := .block i, rule := r, blockScopes := blk.scopes }
+          (out ++ blkRules, i + 1)).1 = acc ++ extra ∧
+        ∀ sr ∈ extra.toList, ∃ m ≥ L + 1, sr.origin = .block m
+  | [], acc, _, _ => ⟨#[], by simp, by simp⟩
+  | blk :: rest, acc, k, hk => by
+      dsimp only [List.foldl_cons]
+      let blkRules : Array ScopedRule :=
+        blk.rules.map fun r => { origin := .block k, rule := r, blockScopes := blk.scopes }
+      obtain ⟨extra, heq, hmem⟩ :=
+        allScopedRules_foldl_prefix_attenuation L rest (acc ++ blkRules) (k + 1) (by omega)
+      refine ⟨blkRules ++ extra, by rw [heq]; exact Array.ext' (by simp), fun sr hsr => ?_⟩
+      rw [Array.toList_append, List.mem_append] at hsr
+      rcases hsr with h1 | h2
+      · simp only [blkRules, Array.toList_map, List.mem_map] at h1
+        rcases h1 with ⟨r, _, rfl⟩; exact ⟨k, hk, rfl⟩
+      · exact hmem sr h2
+
+private theorem initWorld_foldl_symsOk (st : SymbolTable) :
+    ∀ (blks : List LoadedBlock) (w : World) (k : Nat),
+      WorldSymsOk st w →
+      (∀ blk ∈ blks, ∀ f ∈ blk.facts.toList, FactSymsOk st f) →
+      WorldSymsOk st (blks.foldl (init := (w, k)) fun (acc, i) blk =>
+        (acc.addFacts (.block i) blk.facts, i + 1)).1
+  | [], w, _, hw, _ => hw
+  | blk :: rest, w, k, hw, hblks => by
+      dsimp only [List.foldl_cons]
+      exact initWorld_foldl_symsOk st rest (w.addFacts (.block k) blk.facts) (k + 1)
+        (addFacts_worldSymsOk st w (.block k) blk.facts hw (hblks blk (List.mem_cons_self ..)))
+        (fun b hb => hblks b (List.mem_cons_of_mem _ hb))
+
+private theorem initWorld_foldl_steps :
+    ∀ (blks : List LoadedBlock) (w : World) (k : Nat),
+      (blks.foldl (init := (w, k)) fun (acc, i) blk =>
+        (acc.addFacts (.block i) blk.facts, i + 1)).1.steps = w.steps
+  | [], w, _ => rfl
+  | blk :: rest, w, k => by
+      dsimp only [List.foldl_cons]
+      rw [initWorld_foldl_steps rest _ (k + 1), addFacts_preserves_steps]
+
+private theorem allScopedRules_foldl_mem (L : Nat) :
+    ∀ (blks : List LoadedBlock) (acc : Array ScopedRule) (k : Nat),
+      k + blks.length ≤ L + 1 →
+      ∀ sr ∈ (blks.foldl (init := (acc, k)) fun (out, i) blk =>
+        let blkRules := blk.rules.map fun r =>
+          { origin := .block i, rule := r, blockScopes := blk.scopes }
+        (out ++ blkRules, i + 1)).1.toList,
+        sr ∈ acc.toList ∨
+        ∃ blk ∈ blks, ∃ r ∈ blk.rules.toList,
+          IsPrefixOrigin L sr.origin ∧ sr.rule = r ∧ sr.blockScopes = blk.scopes
+  | [], acc, _, _, sr, hsr => .inl hsr
+  | blk :: rest, acc, k, hk, sr, hsr => by
+      dsimp only [List.foldl_cons] at hsr
+      let blkRules : Array ScopedRule :=
+        blk.rules.map fun r => { origin := .block k, rule := r, blockScopes := blk.scopes }
+      have hk' : (k + 1) + rest.length ≤ L + 1 := by simp only [List.length_cons] at hk; omega
+      rcases allScopedRules_foldl_mem L rest (acc ++ blkRules) (k + 1) hk' sr hsr with h1 | h2
+      · rw [Array.toList_append, List.mem_append] at h1
+        rcases h1 with ha | hb
+        · exact .inl ha
+        · simp only [blkRules, Array.toList_map, List.mem_map] at hb
+          rcases hb with ⟨r, hr, rfl⟩
+          exact .inr ⟨blk, List.mem_cons_self .., r, hr,
+            .inr ⟨k, by simp only [List.length_cons] at hk; omega, rfl⟩, rfl, rfl⟩
+      · rcases h2 with ⟨b, hb, r, hr, horig, hreq, hbs⟩
+        exact .inr ⟨b, List.mem_cons_of_mem _ hb, r, hr, horig, hreq, hbs⟩
+
+private theorem allScopedChecks_foldl_mem (L : Nat) :
+    ∀ (blks : List LoadedBlock) (acc : Array ScopedCheck) (k : Nat),
+      k + blks.length ≤ L + 1 →
+      ∀ sc ∈ (blks.foldl (init := (acc, k)) fun (out, i) blk =>
+        let blkChecks := blk.checks.mapIdx fun j c =>
+          { origin := .block i, checkIndex := j, check := c, blockScopes := blk.scopes }
+        (out ++ blkChecks, i + 1)).1.toList,
+        sc ∈ acc.toList ∨
+        ∃ blk ∈ blks, ∃ c ∈ blk.checks.toList,
+          IsPrefixOrigin L sc.origin ∧ sc.check = c ∧ sc.blockScopes = blk.scopes
+  | [], acc, _, _, sc, hsc => .inl hsc
+  | blk :: rest, acc, k, hk, sc, hsc => by
+      dsimp only [List.foldl_cons] at hsc
+      let blkChecks : Array ScopedCheck :=
+        blk.checks.mapIdx fun j c =>
+          { origin := .block k, checkIndex := j, check := c, blockScopes := blk.scopes }
+      have hk' : (k + 1) + rest.length ≤ L + 1 := by simp only [List.length_cons] at hk; omega
+      rcases allScopedChecks_foldl_mem L rest (acc ++ blkChecks) (k + 1) hk' sc hsc with h1 | h2
+      · rw [Array.toList_append, List.mem_append] at h1
+        rcases h1 with ha | hb
+        · exact .inl ha
+        · rw [Array.mem_toList_iff, Array.mem_iff_getElem] at hb
+          obtain ⟨j, hj, rfl⟩ := hb
+          simp only [blkChecks, Array.size_mapIdx] at hj
+          simp only [blkChecks, Array.getElem_mapIdx]
+          have hcm : blk.checks[j] ∈ blk.checks.toList :=
+            Array.mem_toList_iff.mpr (Array.getElem_mem hj)
+          exact .inr ⟨blk, List.mem_cons_self .., blk.checks[j], hcm,
+            .inr ⟨k, by simp only [List.length_cons] at hk; omega, rfl⟩, rfl, rfl⟩
+      · rcases h2 with ⟨b, hb, c, hc, horig, hceq, hbs⟩
+        exact .inr ⟨b, List.mem_cons_of_mem _ hb, c, hc, horig, hceq, hbs⟩
+
+/-- All symbols AND public-key scope indices in `auth` resolve in `auth.symbols`. -/
+def AuthorizerResolved (auth : Authorizer) : Prop :=
+  AuthorizerSymsResolved auth ∧
+  (∀ s ∈ auth.scopes.toList, ScopePkOk auth.symbols s) ∧
+  (∀ r ∈ auth.rules.toList, ∀ s ∈ r.scopes.toList, ScopePkOk auth.symbols s) ∧
+  (∀ c ∈ auth.checks.toList, ∀ q ∈ c.queries.toList, ∀ s ∈ q.scopes.toList, ScopePkOk auth.symbols s) ∧
+  (∀ p ∈ auth.policies.toList, ∀ q ∈ p.queries.toList, ∀ s ∈ q.scopes.toList, ScopePkOk auth.symbols s) ∧
+  (∀ blk ∈ auth.tokenBlocks.toList,
+    (∀ s ∈ blk.scopes.toList, ScopePkOk auth.symbols s) ∧
+    (∀ r ∈ blk.rules.toList, ∀ s ∈ r.scopes.toList, ScopePkOk auth.symbols s) ∧
+    (∀ c ∈ blk.checks.toList, ∀ q ∈ c.queries.toList, ∀ s ∈ q.scopes.toList, ScopePkOk auth.symbols s))
+
+/-- A scope uses no `.publicKey` entry (only `.authority` or `.previous`). -/
+def IsNoPublicKeyScope (s : Scope) : Prop :=
+  s = .authority ∨ s = .previous
+
+/-- Every scope in `auth` (authorizer + loaded token blocks) is `.authority` or `.previous`,
+    permitting arbitrary `trusting authority` and `trusting previous` across prefix blocks. -/
+def AuthorizerNoPublicKeyScopes (auth : Authorizer) : Prop :=
+  (∀ s ∈ auth.scopes.toList, IsNoPublicKeyScope s) ∧
+  (∀ r ∈ auth.rules.toList, ∀ s ∈ r.scopes.toList, IsNoPublicKeyScope s) ∧
+  (∀ c ∈ auth.checks.toList, ∀ q ∈ c.queries.toList, ∀ s ∈ q.scopes.toList, IsNoPublicKeyScope s) ∧
+  (∀ p ∈ auth.policies.toList, ∀ q ∈ p.queries.toList, ∀ s ∈ q.scopes.toList, IsNoPublicKeyScope s) ∧
+  (∀ blk ∈ auth.tokenBlocks.toList,
+    (∀ s ∈ blk.scopes.toList, IsNoPublicKeyScope s) ∧
+    (∀ r ∈ blk.rules.toList, ∀ s ∈ r.scopes.toList, IsNoPublicKeyScope s) ∧
+    (∀ c ∈ blk.checks.toList, ∀ q ∈ c.queries.toList, ∀ s ∈ q.scopes.toList, IsNoPublicKeyScope s))
+
+/-- Every non-negative `.publicKey` scope index resolving in `st` maps to a key in `allowedPks`. -/
+def ScopePkIn (st : SymbolTable) (allowedPks : List PublicKey) : Scope → Prop
+  | .authority => True
+  | .previous  => True
+  | .publicKey pkIdx =>
+      pkIdx < 0 ∨ ∀ pk, st.resolvePublicKey? pkIdx.toInt.toNat = some pk → pk ∈ allowedPks
+
+/-- Every `.publicKey` scope appearing in `auth` resolves only to public keys in `allowedPks`. -/
+def AuthorizerPublicKeyScopesIn (auth : Authorizer) (allowedPks : List PublicKey) : Prop :=
+  (∀ s ∈ auth.scopes.toList, ScopePkIn auth.symbols allowedPks s) ∧
+  (∀ r ∈ auth.rules.toList, ∀ s ∈ r.scopes.toList, ScopePkIn auth.symbols allowedPks s) ∧
+  (∀ c ∈ auth.checks.toList, ∀ q ∈ c.queries.toList, ∀ s ∈ q.scopes.toList, ScopePkIn auth.symbols allowedPks s) ∧
+  (∀ p ∈ auth.policies.toList, ∀ q ∈ p.queries.toList, ∀ s ∈ q.scopes.toList, ScopePkIn auth.symbols allowedPks s) ∧
+  (∀ blk ∈ auth.tokenBlocks.toList,
+    (∀ s ∈ blk.scopes.toList, ScopePkIn auth.symbols allowedPks s) ∧
+    (∀ r ∈ blk.rules.toList, ∀ s ∈ r.scopes.toList, ScopePkIn auth.symbols allowedPks s) ∧
+    (∀ c ∈ blk.checks.toList, ∀ q ∈ c.queries.toList, ∀ s ∈ q.scopes.toList, ScopePkIn auth.symbols allowedPks s))
+
+private theorem isNoPublicKeyScope_imp_pkIn (st : SymbolTable) (allowedPks : List PublicKey)
+    {s : Scope} (h : IsNoPublicKeyScope s) : ScopePkIn st allowedPks s := by
+  rcases h with rfl | rfl <;> trivial
+
+/-- Any authorizer with no `.publicKey` scopes satisfies `AuthorizerPublicKeyScopesIn` for any `allowedPks`. -/
+theorem authorizerNoPublicKeyScopes_imp_in (auth : Authorizer) (allowedPks : List PublicKey)
+    (h : AuthorizerNoPublicKeyScopes auth) : AuthorizerPublicKeyScopesIn auth allowedPks :=
+  ⟨fun s hs => isNoPublicKeyScope_imp_pkIn _ _ (h.1 s hs),
+   fun r hr s hs => isNoPublicKeyScope_imp_pkIn _ _ (h.2.1 r hr s hs),
+   fun c hc q hq s hs => isNoPublicKeyScope_imp_pkIn _ _ (h.2.2.1 c hc q hq s hs),
+   fun p hp q hq s hs => isNoPublicKeyScope_imp_pkIn _ _ (h.2.2.2.1 p hp q hq s hs),
+   fun blk hb =>
+     let hblk := h.2.2.2.2 blk hb
+     ⟨fun s hs => isNoPublicKeyScope_imp_pkIn _ _ (hblk.1 s hs),
+      fun r hr s hs => isNoPublicKeyScope_imp_pkIn _ _ (hblk.2.1 r hr s hs),
+      fun c hc q hq s hs => isNoPublicKeyScope_imp_pkIn _ _ (hblk.2.2 c hc q hq s hs)⟩⟩
+
+/-- No suffix block `m > L` of `raw'` carries a third-party signature under `extPk` whose
+    `(blockData, prevSig)` pair was queried to the third-party oracle. -/
+def noQueriedSuffixExt (L : Nat) (extPk : PublicKey)
+    (tpQueried : List (ByteArray × Signature)) (raw' : RawToken) : Prop :=
+  ∀ m, L < m → m ≤ raw'.blocks.size →
+    ∀ ext ps, (blockAt raw' m).externalSignature = some ext →
+      ext.publicKey = extPk →
+      prevSigAt raw' m = some ps →
+      ((blockAt raw' m).block, ps) ∉ tpQueried
+
+private theorem scopeNoSuffixMatch_of_pkIn (L : Nat) (st : SymbolTable)
+    (allowedPks : List PublicKey) (tok' : Token) (extKeys' : Array (Option PublicKey))
+    (hek : ∀ i (hi : i < extKeys'.size),
+      extKeys'[i]'hi = (blockAt tok'.raw i).externalSignature.map (·.publicKey))
+    (hsz : extKeys'.size = 1 + tok'.raw.blocks.size)
+    (hnoMatch : ¬ ∃ m, L < m ∧ m ≤ tok'.raw.blocks.size ∧
+      ∃ ext, (blockAt tok'.raw m).externalSignature = some ext ∧ ext.publicKey ∈ allowedPks)
+    {s : Scope} (hpkIn : ScopePkIn st allowedPks s) :
+    ScopeNoSuffixMatch L st.publicKeys extKeys' s := by
+  cases s with
+  | authority | previous => trivial
+  | publicKey pkIdx =>
+      rcases hpkIn with hneg | hin
+      · exact .inl hneg
+      · right
+        intro targetPk hres i hgt hi heq
+        have htMem : targetPk ∈ allowedPks := hin targetPk hres
+        rw [hek i hi] at heq
+        cases hex : (blockAt tok'.raw i).externalSignature with
+        | none => rw [hex] at heq; simp at heq
+        | some ext =>
+            rw [hex] at heq; simp only [Option.map_some, Option.some.injEq] at heq
+            exact hnoMatch ⟨i, hgt, by omega, ext, hex, heq ▸ htMem⟩
+
+private theorem prefixBlocks_eq_of_decode_match (L : Nat) (tok' : Token)
+    (prefixDatas : Fin (L + 1) → ByteArray) (prefixBlks : List Protobuf.Block)
+    (decodeLimits : DecodeLimits)
+    (hLen : prefixBlks.length = L + 1)
+    (hdecPref : ∀ k : Fin (L + 1),
+      decodeBlock (prefixDatas k) decodeLimits = .ok (prefixBlks[k.val]'(by omega)))
+    (hsz : tok'.blocks.size = 1 + tok'.raw.blocks.size)
+    (hdec : ∀ k (hk : k ≤ tok'.raw.blocks.size),
+      decodeBlock (blockAt tok'.raw k).block decodeLimits = .ok (tok'.blocks[k]'(by omega)))
+    (hlen : L ≤ tok'.raw.blocks.size)
+    (hmatch : ∀ k : Fin (L + 1),
+      (blockAt tok'.raw k.val).block = prefixDatas k ∧
+      (blockAt tok'.raw k.val).externalSignature = none) :
+    ∃ restBlks : List Protobuf.Block, tok'.blocks.toList = prefixBlks ++ restBlks := by
+  have htakeLen : (tok'.blocks.toList.take (L + 1)).length = prefixBlks.length := by
+    rw [List.length_take, hLen]
+    have : tok'.blocks.toList.length = tok'.blocks.size := rfl
+    omega
+  have htakeEq : tok'.blocks.toList.take (L + 1) = prefixBlks := by
+    apply List.ext_getElem htakeLen
+    intro i hi1 hi2
+    have hiLt : i < L + 1 := by omega
+    have hiLe : i ≤ tok'.raw.blocks.size := by omega
+    have hd1 := hdec i hiLe
+    rw [(hmatch ⟨i, hiLt⟩).1, hdecPref ⟨i, hiLt⟩] at hd1
+    have hblkEq := Except.ok.inj hd1.symm
+    have hlhs : (tok'.blocks.toList.take (L + 1))[i]'hi1 = tok'.blocks[i]'(by omega) := by
+      rw [List.getElem_take]; rfl
+    rw [hlhs, hblkEq]
+  exact ⟨tok'.blocks.toList.drop (L + 1), by rw [← htakeEq, List.take_append_drop]⟩
+
+/-- **Deterministic Multi-Block Prefix + Third-Party Pipeline Lemma**:
+    If `tok'` (parsed from raw wire bytes) matches the `(L + 1)`-block first-party prefix
+    `prefixDatas` (with `externalSignature = none` on `0 .. L`) and `auth0` allows `tok'` with
+    policy index `idx`, then either `authHonest` (loaded with just `prefixBlks`) already allows
+    with `idx`, OR some suffix block `m > L` carries an external signature under a key in
+    `allowedPks`. -/
+theorem parseToken_same_prefix_implies_honest_allow_or_suffix_extKey
+    {ι : Type} {spec : OracleSpec ι}
+    (S : DeterministicSuite spec) (rootPk : PublicKey)
+    (L : Nat) (prefixDatas : Fin (L + 1) → ByteArray) (prefixBlks : List Protobuf.Block)
+    (allowedPks : List PublicKey)
+    (auth0 authHonest : Authorizer) (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (bytes' : ByteArray) (tok' : Token) (auth' : Authorizer) (idx : Nat)
+    (hLen : prefixBlks.length = L + 1)
+    (hdecPref : ∀ k : Fin (L + 1),
+      decodeBlock (prefixDatas k) decodeLimits = .ok (prefixBlks[k.val]'(by omega)))
+    (hloadHonest : loadPrefixBlocks auth0 prefixBlks = .ok authHonest)
+    (hcap : StepCapOk auth0.limits.maxSteps 0)
+    (hres : AuthorizerResolved authHonest)
+    (hpkIn : AuthorizerPublicKeyScopesIn authHonest allowedPks)
+    (hffi : FfiSymsOk authHonest.symbols auth0.ffi)
+    (hparse : Biscuit.parseToken S.toSignatureSuite rootPk bytes' allowSealed decodeLimits = .ok tok')
+    (hlen : L ≤ tok'.raw.blocks.size)
+    (hmatch : ∀ k : Fin (L + 1),
+      (blockAt tok'.raw k.val).block = prefixDatas k ∧
+      (blockAt tok'.raw k.val).externalSignature = none)
+    (hadd : auth0.addToken tok' = .ok auth')
+    (hallow : auth'.authorize = .allow idx) :
+    authHonest.authorize = .allow idx ∨
+    ∃ m, L < m ∧ m ≤ tok'.raw.blocks.size ∧
+      ∃ ext, (blockAt tok'.raw m).externalSignature = some ext ∧ ext.publicKey ∈ allowedPks := by
+  by_cases hExt : ∃ m, L < m ∧ m ≤ tok'.raw.blocks.size ∧
+      ∃ ext, (blockAt tok'.raw m).externalSignature = some ext ∧ ext.publicKey ∈ allowedPks
+  · exact .inr hExt
+  · left
+    obtain ⟨hszTok, hdecTok⟩ :=
+      parseToken_blocks_decode S rootPk bytes' tok' allowSealed decodeLimits hparse
+    obtain ⟨restBlks, hblksList⟩ :=
+      prefixBlocks_eq_of_decode_match L tok' prefixDatas prefixBlks decodeLimits
+        hLen hdecPref hszTok hdecTok hlen hmatch
+    obtain ⟨hext, ⟨attBlocks, htbEq⟩, hszH, hextKeys, hekAll,
+        hscopesEq, hfactsEq, hrulesEq, hchecksEq, hpolsEq, hworldEq,
+        hnc', hncH, hlimEq, hffiEq, hlimH, hworldH, hffiH⟩ :=
+      addToken_prefix_split L auth0 authHonest auth' tok' prefixBlks restBlks
+        hLen hblksList hszTok (fun k hk => (hmatch ⟨k, by omega⟩).2) hloadHonest hadd
+    have hekSz : auth'.blockExternalKeys.size = 1 + tok'.raw.blocks.size := by
+      unfold Authorizer.blockExternalKeys
+      have htbSz : auth'.tokenBlocks.size = tok'.blocks.size := by
+        unfold Authorizer.addToken at hadd
+        simp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at hadd
+        cases hl : Authorizer.addTokenBlocksLoop 0 tok'.blocks.toList
+            (tok'.raw.authority :: tok'.raw.blocks.toList) SymbolTable.empty auth0.symbols
+            (Array.mkEmpty tok'.blocks.size) with
+        | error _ => rw [hl] at hadd; cases hadd
+        | ok res =>
+            rw [hl] at hadd; simp only [Except.ok.injEq] at hadd; subst hadd
+            have hs := (addTokenBlocksLoop_size_and_extKeys tok'.blocks.toList
+              (tok'.raw.authority :: tok'.raw.blocks.toList) 0 SymbolTable.empty auth0.symbols
+              (Array.mkEmpty tok'.blocks.size) res.1 res.2 (by simp; omega) hl).1
+            simpa [Array.mkEmpty] using hs
+      simp [htbSz, hszTok]
+    have hPair : ∀ {s : Scope}, ScopePkOk authHonest.symbols s →
+        ScopePkIn authHonest.symbols allowedPks s →
+        ScopePkOk authHonest.symbols s ∧
+          ScopeNoSuffixMatch L authHonest.symbols.publicKeys auth'.blockExternalKeys s :=
+      fun hok hin => ⟨hok, scopeNoSuffixMatch_of_pkIn L authHonest.symbols allowedPks tok'
+        auth'.blockExternalKeys hekAll hekSz hExt hin⟩
+    have hworldSplit :
+        prefixSlice L authHonest.initWorld.facts = prefixSlice L auth'.initWorld.facts ∧
+        authHonest.initWorld.facts.size ≤ auth'.initWorld.facts.size ∧
+        auth'.initWorld.steps = authHonest.initWorld.steps ∧
+        auth'.initWorld.iterations = authHonest.initWorld.iterations := by
+      unfold Authorizer.initWorld
+      simp only [htbEq, hworldEq, hfactsEq, ← Array.foldl_toList, Array.toList_append, List.foldl_append]
+      have hidx : (authHonest.tokenBlocks.toList.foldl
+          (init := (authHonest.world.addFacts .authorizer authHonest.facts, 0))
+          fun (w, i) blk => (w.addFacts (.block i) blk.facts, i + 1)).2 = L + 1 := by
+        rw [foldl_index_snd _ (fun ⟨_, _⟩ _ => rfl)]; simp [hszH]
+      rw [show (authHonest.tokenBlocks.toList.foldl
+          (init := (authHonest.world.addFacts .authorizer authHonest.facts, 0))
+          fun (w, i) blk => (w.addFacts (.block i) blk.facts, i + 1)) =
+        ((authHonest.tokenBlocks.toList.foldl
+          (init := (authHonest.world.addFacts .authorizer authHonest.facts, 0))
+          fun (w, i) blk => (w.addFacts (.block i) blk.facts, i + 1)).1, L + 1) from
+        Prod.ext rfl hidx]
+      exact initWorld_foldl_prefix_attenuation L attBlocks.toList _ (L + 1) (Nat.le_refl _)
+    obtain ⟨rulesB, hrulesSplit, hrulesBOrig⟩ :
+        ∃ rulesB, auth'.allScopedRules = authHonest.allScopedRules ++ rulesB ∧
+          ∀ sr ∈ rulesB.toList, ∃ k ≥ L + 1, sr.origin = .block k := by
+      unfold Authorizer.allScopedRules
+      simp only [htbEq, hrulesEq, hscopesEq, ← Array.foldl_toList, Array.toList_append, List.foldl_append]
+      let authRules : Array ScopedRule := authHonest.rules.map fun r =>
+        { origin := .authorizer, rule := r, blockScopes := authHonest.scopes }
+      have hidx : (authHonest.tokenBlocks.toList.foldl (init := (authRules, 0))
+          fun (out, i) blk =>
+            let blkRules := blk.rules.map fun r =>
+              { origin := .block i, rule := r, blockScopes := blk.scopes }
+            (out ++ blkRules, i + 1)).2 = L + 1 := by
+        rw [foldl_index_snd _ (fun ⟨_, _⟩ _ => rfl)]; simp [hszH]
+      rw [show (authHonest.tokenBlocks.toList.foldl (init := (authRules, 0))
+          fun (out, i) blk =>
+            let blkRules := blk.rules.map fun r =>
+              { origin := .block i, rule := r, blockScopes := blk.scopes }
+            (out ++ blkRules, i + 1)) =
+        ((authHonest.tokenBlocks.toList.foldl (init := (authRules, 0))
+          fun (out, i) blk =>
+            let blkRules := blk.rules.map fun r =>
+              { origin := .block i, rule := r, blockScopes := blk.scopes }
+            (out ++ blkRules, i + 1)).1, L + 1) from Prod.ext rfl hidx]
+      exact allScopedRules_foldl_prefix_attenuation L attBlocks.toList _ (L + 1) (Nat.le_refl _)
+    obtain ⟨checksB, hchecksSplit⟩ :
+        ∃ checksB, auth'.allScopedChecks = authHonest.allScopedChecks ++ checksB := by
+      unfold Authorizer.allScopedChecks
+      simp only [htbEq, hchecksEq, hscopesEq, ← Array.foldl_toList, Array.toList_append, List.foldl_append]
+      let authChecks : Array ScopedCheck := authHonest.checks.mapIdx fun j c =>
+        { origin := .authorizer, checkIndex := j, check := c, blockScopes := authHonest.scopes }
+      have hidx : (authHonest.tokenBlocks.toList.foldl (init := (authChecks, 0))
+          fun (out, i) blk =>
+            let blkChecks := blk.checks.mapIdx fun j c =>
+              { origin := .block i, checkIndex := j, check := c, blockScopes := blk.scopes }
+            (out ++ blkChecks, i + 1)).2 = L + 1 := by
+        rw [foldl_index_snd _ (fun ⟨_, _⟩ _ => rfl)]; simp [hszH]
+      rw [show (authHonest.tokenBlocks.toList.foldl (init := (authChecks, 0))
+          fun (out, i) blk =>
+            let blkChecks := blk.checks.mapIdx fun j c =>
+              { origin := .block i, checkIndex := j, check := c, blockScopes := blk.scopes }
+            (out ++ blkChecks, i + 1)) =
+        ((authHonest.tokenBlocks.toList.foldl (init := (authChecks, 0))
+          fun (out, i) blk =>
+            let blkChecks := blk.checks.mapIdx fun j c =>
+              { origin := .block i, checkIndex := j, check := c, blockScopes := blk.scopes }
+            (out ++ blkChecks, i + 1)).1, L + 1) from Prod.ext rfl hidx]
+      exact allScopedChecks_foldl_append attBlocks.toList _ (L + 1)
+    obtain ⟨⟨hSyWorld, hSyFacts, hSyRules, hSyChecks, hSyPols, hSyBlks⟩,
+        hOkAuth, hOkRules, hOkChecks, hOkPols, hOkBlks⟩ := hres
+    obtain ⟨hInAuth, hInRules, hInChecks, hInPols, hInBlks⟩ := hpkIn
+    have hAuthScopesPair : ∀ s ∈ authHonest.scopes.toList,
+        ScopePkOk authHonest.symbols s ∧
+        ScopeNoSuffixMatch L authHonest.symbols.publicKeys auth'.blockExternalKeys s :=
+      fun s hs => hPair (hOkAuth s hs) (hInAuth s hs)
+    have hHonestRulesProp : ∀ sr ∈ authHonest.allScopedRules.toList,
+        IsPrefixOrigin L sr.origin ∧
+        (∀ s ∈ sr.rule.scopes.toList, ScopePkOk authHonest.symbols s ∧
+          ScopeNoSuffixMatch L authHonest.symbols.publicKeys auth'.blockExternalKeys s) ∧
+        (∀ s ∈ sr.blockScopes.toList, ScopePkOk authHonest.symbols s ∧
+          ScopeNoSuffixMatch L authHonest.symbols.publicKeys auth'.blockExternalKeys s) ∧
+        RuleSymsOk authHonest.symbols sr.rule := by
+      intro sr hsr
+      unfold Authorizer.allScopedRules at hsr
+      simp only [← Array.foldl_toList] at hsr
+      rcases allScopedRules_foldl_mem L authHonest.tokenBlocks.toList _ 0
+          (by simp [hszH]) sr hsr with h1 | h2
+      · simp only [Array.toList_map, List.mem_map] at h1
+        rcases h1 with ⟨r, hr, rfl⟩
+        exact ⟨.inl rfl, fun s hs => hPair (hOkRules r hr s hs) (hInRules r hr s hs),
+          hAuthScopesPair, hSyRules r hr⟩
+      · rcases h2 with ⟨blk, hb, r, hr, horig, hreq, hbs⟩
+        rw [hreq, hbs]
+        exact ⟨horig,
+          fun s hs => hPair ((hOkBlks blk hb).2.1 r hr s hs) ((hInBlks blk hb).2.1 r hr s hs),
+          fun s hs => hPair ((hOkBlks blk hb).1 s hs) ((hInBlks blk hb).1 s hs),
+          (hSyBlks blk hb).2.1 r hr⟩
+    have hHonestChecksProp : ∀ sc ∈ authHonest.allScopedChecks.toList,
+        IsPrefixOrigin L sc.origin ∧
+        (∀ s ∈ sc.blockScopes.toList, ScopePkOk authHonest.symbols s ∧
+          ScopeNoSuffixMatch L authHonest.symbols.publicKeys auth'.blockExternalKeys s) ∧
+        (∀ q ∈ sc.check.queries.toList, ∀ s ∈ q.scopes.toList, ScopePkOk authHonest.symbols s ∧
+          ScopeNoSuffixMatch L authHonest.symbols.publicKeys auth'.blockExternalKeys s) ∧
+        CheckSymsOk authHonest.symbols sc.check := by
+      intro sc hsc
+      unfold Authorizer.allScopedChecks at hsc
+      simp only [← Array.foldl_toList] at hsc
+      rcases allScopedChecks_foldl_mem L authHonest.tokenBlocks.toList _ 0
+          (by simp [hszH]) sc hsc with h1 | h2
+      · rw [Array.mem_toList_iff, Array.mem_iff_getElem] at h1
+        obtain ⟨j, hj, rfl⟩ := h1
+        simp only [Array.size_mapIdx] at hj
+        simp only [Array.getElem_mapIdx]
+        have hcm : authHonest.checks[j] ∈ authHonest.checks.toList :=
+          Array.mem_toList_iff.mpr (Array.getElem_mem hj)
+        exact ⟨.inl rfl, hAuthScopesPair,
+          fun q hq s hs => hPair (hOkChecks _ hcm q hq s hs) (hInChecks _ hcm q hq s hs),
+          hSyChecks _ hcm⟩
+      · rcases h2 with ⟨blk, hb, c, hc, horig, hceq, hbs⟩
+        rw [hceq, hbs]
+        exact ⟨horig,
+          fun s hs => hPair ((hOkBlks blk hb).1 s hs) ((hInBlks blk hb).1 s hs),
+          fun q hq s hs => hPair ((hOkBlks blk hb).2.2 c hc q hq s hs) ((hInBlks blk hb).2.2 c hc q hq s hs),
+          (hSyBlks blk hb).2.2 c hc⟩
+    have hHonestPolsProp : ∀ pol ∈ authHonest.policies.toList,
+        (∀ q ∈ pol.queries.toList, ∀ s ∈ q.scopes.toList, ScopePkOk authHonest.symbols s ∧
+          ScopeNoSuffixMatch L authHonest.symbols.publicKeys auth'.blockExternalKeys s) ∧
+        PolicySymsOk authHonest.symbols pol :=
+      fun pol hpol =>
+        ⟨fun q hq s hs => hPair (hOkPols pol hpol q hq s hs) (hInPols pol hpol q hq s hs),
+         hSyPols pol hpol⟩
+    have hHonestInitSyms : WorldSymsOk authHonest.symbols authHonest.initWorld := by
+      unfold Authorizer.initWorld
+      rw [← Array.foldl_toList]
+      exact initWorld_foldl_symsOk authHonest.symbols authHonest.tokenBlocks.toList _ 0
+        (addFacts_worldSymsOk authHonest.symbols authHonest.world .authorizer authHonest.facts hSyWorld hSyFacts)
+        (fun blk hb => (hSyBlks blk hb).1)
+    have hCapInit : StepCapOk authHonest.limits.maxSteps authHonest.initWorld.steps := by
+      have hstEq : authHonest.initWorld.steps = 0 := by
+        unfold Authorizer.initWorld
+        rw [← Array.foldl_toList, initWorld_foldl_steps, addFacts_preserves_steps, hworldH]
+      rw [hstEq, hlimH]; exact hcap
+    have hAuth' : AuthorizesScoped auth'.initWorld auth'.allScopedRules auth'.allScopedChecks
+        auth'.policies auth'.symbols auth'.scopes auth'.blockExternalKeys auth'.limits auth'.ffi idx :=
+      (authorize_allow_iff auth' idx hnc').mp hallow
+    rw [hrulesSplit, hchecksSplit, hpolsEq, hscopesEq, hlimEq, hffiEq] at hAuth'
+    have hAuthStripped : AuthorizesScoped authHonest.initWorld authHonest.allScopedRules
+        authHonest.allScopedChecks authHonest.policies auth'.symbols authHonest.scopes
+        auth'.blockExternalKeys authHonest.limits authHonest.ffi idx :=
+      attenuation_monotonicity_prefix L authHonest.initWorld auth'.initWorld
+        authHonest.allScopedRules rulesB authHonest.allScopedChecks checksB
+        authHonest.policies auth'.symbols authHonest.scopes auth'.blockExternalKeys
+        authHonest.limits authHonest.ffi idx hCapInit
+        hworldSplit.1 hworldSplit.2.1 hworldSplit.2.2.1 hworldSplit.2.2.2
+        (fun sr hsr =>
+          let ⟨ho, hrs, hbs, _⟩ := hHonestRulesProp sr hsr
+          ⟨ho, (resolveTrustedOrigins_prefix_eq L sr.origin sr.rule.scopes sr.blockScopes
+            authHonest.blockExternalKeys auth'.blockExternalKeys ho hext hextKeys hrs hbs).2⟩)
+        (fun sc hsc q hq =>
+          let ⟨ho, hbs, hqs, _⟩ := hHonestChecksProp sc hsc
+          (resolveTrustedOrigins_prefix_eq L sc.origin q.scopes sc.blockScopes
+            authHonest.blockExternalKeys auth'.blockExternalKeys ho hext hextKeys (hqs q hq) hbs).2)
+        (fun pol hpol q hq =>
+          (resolveTrustedOrigins_prefix_eq L .authorizer q.scopes authHonest.scopes
+            authHonest.blockExternalKeys auth'.blockExternalKeys (.inl rfl) hext hextKeys
+            ((hHonestPolsProp pol hpol).1 q hq) hAuthScopesPair).2)
+        hrulesBOrig hAuth'
+    have hAuthHonest : AuthorizesScoped authHonest.initWorld authHonest.allScopedRules
+        authHonest.allScopedChecks authHonest.policies authHonest.symbols authHonest.scopes
+        authHonest.blockExternalKeys authHonest.limits authHonest.ffi idx :=
+      authorizesScoped_prefix_symbolTable_eq L hext authHonest.initWorld authHonest.allScopedRules
+        authHonest.allScopedChecks authHonest.policies authHonest.scopes
+        authHonest.blockExternalKeys auth'.blockExternalKeys hextKeys authHonest.limits authHonest.ffi idx
+        hHonestInitSyms hAuthScopesPair hHonestRulesProp hHonestChecksProp hHonestPolsProp
+        (hffiH ▸ hffi) hAuthStripped
+    exact (authorize_allow_iff authHonest idx hncH).mpr hAuthHonest
+
+/-- Corollary of `parseToken_same_prefix_implies_honest_allow_or_suffix_extKey` when `authHonest`
+    contains no `.publicKey` scopes (permitting arbitrary `.authority` and `.previous` scopes
+    across blocks `0 .. L`). -/
+theorem parseToken_same_prefix_implies_honest_allow
+    {ι : Type} {spec : OracleSpec ι}
+    (S : DeterministicSuite spec) (rootPk : PublicKey)
+    (L : Nat) (prefixDatas : Fin (L + 1) → ByteArray) (prefixBlks : List Protobuf.Block)
+    (auth0 authHonest : Authorizer) (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (bytes' : ByteArray) (tok' : Token) (auth' : Authorizer) (idx : Nat)
+    (hLen : prefixBlks.length = L + 1)
+    (hdecPref : ∀ k : Fin (L + 1),
+      decodeBlock (prefixDatas k) decodeLimits = .ok (prefixBlks[k.val]'(by omega)))
+    (hloadHonest : loadPrefixBlocks auth0 prefixBlks = .ok authHonest)
+    (hcap : StepCapOk auth0.limits.maxSteps 0)
+    (hres : AuthorizerResolved authHonest)
+    (hnoPk : AuthorizerNoPublicKeyScopes authHonest)
+    (hffi : FfiSymsOk authHonest.symbols auth0.ffi)
+    (hparse : Biscuit.parseToken S.toSignatureSuite rootPk bytes' allowSealed decodeLimits = .ok tok')
+    (hlen : L ≤ tok'.raw.blocks.size)
+    (hmatch : ∀ k : Fin (L + 1),
+      (blockAt tok'.raw k.val).block = prefixDatas k ∧
+      (blockAt tok'.raw k.val).externalSignature = none)
+    (hadd : auth0.addToken tok' = .ok auth')
+    (hallow : auth'.authorize = .allow idx) :
+    authHonest.authorize = .allow idx := by
+  rcases parseToken_same_prefix_implies_honest_allow_or_suffix_extKey S rootPk L prefixDatas
+      prefixBlks [] auth0 authHonest allowSealed decodeLimits bytes' tok' auth' idx hLen hdecPref
+      hloadHonest hcap hres (authorizerNoPublicKeyScopes_imp_in authHonest [] hnoPk) hffi hparse
+      hlen hmatch hadd hallow with hall | ⟨_, _, _, _, _, hmem⟩
+  · exact hall
+  · cases hmem
+
+end PrefixAndThirdParty
+
+/-! ## 6. Theorem 1: Multi-Block Prefix End-to-End Authorization Unforgeability -/
+
+section PrefixEndToEnd
+
+open scoped Classical
+
+private theorem verifyChain_allowSealed_true {ι : Type} {spec : OracleSpec ι}
+    (S : DeterministicSuite spec) (rootPk : PublicKey) (raw : RawToken) (allowSealed : Bool)
+    (hver : verifyChain S.toSignatureSuite rootPk raw allowSealed = .ok ()) :
+    verifyChain S.toSignatureSuite rootPk raw true = .ok () := by
+  have hv := (verifyChain_ok_iff S rootPk raw allowSealed).mp hver
+  exact (verifyChain_ok_iff S rootPk raw true).mpr
+    ⟨⟨Or.inl rfl, hv.1.2⟩, hv.2.1, hv.2.2.1, hv.2.2.2⟩
+
+/-- End-to-end raw-byte authorization unforgeability experiment for an `(L + 1)`-block honest prefix. -/
+noncomputable def rawBytesPrefixAuthEscalationExperiment (S : DeterministicSuite unifSpec)
+    (alg : Algorithm) (L : ℕ) (prefixDatas : Fin (L + 1) → ByteArray) (auth0 : Authorizer)
+    (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (adv : RawBytesChainForgeAdversary) : ProbComp Bool := do
+  let keys ← sampleKeyVec (L + 2) (S.algOf alg).keygen
+  let (honestTok, _) ← buildChainPrefix S alg L prefixDatas keys L (Nat.le_refl L)
+  let bytes' ← adv.main (keys ⟨0, by omega⟩).1 (encodeRawToken honestTok)
+  pure (rawBytesAuthEscalationWin S alg auth0 allowSealed decodeLimits (keys ⟨0, by omega⟩).1 bytes')
+
+/-- Advantage of an adversary in the `(L + 1)`-block prefix end-to-end authorization experiment. -/
+noncomputable def rawBytesPrefixAuthEscalationAdvantage (S : DeterministicSuite unifSpec)
+    (alg : Algorithm) (L : ℕ) (prefixDatas : Fin (L + 1) → ByteArray) (auth0 : Authorizer)
+    (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (adv : RawBytesChainForgeAdversary) : ℝ≥0∞ :=
+  ProbCompRuntime.probComp.evalDist
+    (rawBytesPrefixAuthEscalationExperiment S alg L prefixDatas auth0 allowSealed decodeLimits adv) {true}
+
+/-- **Theorem 1 — Multi-Block Prefix End-to-End Authorization Unforgeability**:
+    Generalizes `biscuit_end_to_end_authorization_unforgeable` to any `(L + 1)`-block honest
+    first-party prefix `prefixDatas`, allowing arbitrary `trusting authority` and `trusting previous`
+    scopes across `auth0` and blocks `0 .. L` (no `AuthorizerAuthorityScoped`, no `\0ALGORITHM`
+    restriction on block `0`, and no `NoSublist` hypothesis on adversarial blocks or signatures). -/
+theorem biscuit_prefix_end_to_end_authorization_unforgeable
+    (S : DeterministicSuite unifSpec) (alg : Algorithm) (L : ℕ)
+    (prefixDatas : Fin (L + 1) → ByteArray) (prefixBlks : List Protobuf.Block)
+    (auth0 authHonest : Authorizer) (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (hLen : prefixBlks.length = L + 1)
+    (hdecPref : ∀ k : Fin (L + 1),
+      decodeBlock (prefixDatas k) decodeLimits = .ok (prefixBlks[k.val]'(by omega)))
+    (hnoAlg : ∀ k : Fin (L + 1), 1 ≤ k.val →
+      NoSublist (tagPrefixList "ALGORITHM") (prefixDatas k).data.toList)
+    (hloadHonest : loadPrefixBlocks auth0 prefixBlks = .ok authHonest)
+    (hcap : StepCapOk auth0.limits.maxSteps 0)
+    (hres : AuthorizerResolved authHonest)
+    (hnoPk : AuthorizerNoPublicKeyScopes authHonest)
+    (hffi : FfiSymsOk authHonest.symbols auth0.ffi)
+    (hdeny : ∀ idx, authHonest.authorize ≠ .allow idx)
+    (hSignFromSk : ∀ pk sk, S.publicOfSk alg sk = some pk →
+      ∀ msg σ, σ ∈ support ((S.algOf alg).sign pk sk msg) → S.verifyFn alg pk msg σ = true)
+    (adv : RawBytesChainForgeAdversary) :
+    rawBytesPrefixAuthEscalationAdvantage S alg L prefixDatas auth0 allowSealed decodeLimits adv ≤
+      (L + 1 : ℝ≥0∞) *
+        SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+          (chainReduction S alg L prefixDatas (liftRawChainForgeAdv decodeLimits adv)) := by
+  let joint : ProbComp (((Fin (L + 2) → ByteArray × ByteArray) ×
+      (Fin (L + 1) → ByteArray × Signature)) × ByteArray) := do
+    let keys ← sampleKeyVec (L + 2) (S.algOf alg).keygen
+    let (honestTok, pairs) ← buildChainPrefix S alg L prefixDatas keys L (Nat.le_refl L)
+    let bytes' ← adv.main (keys ⟨0, by omega⟩).1 (encodeRawToken honestTok)
+    pure ((keys, pairs), bytes')
+  have hle : rawBytesPrefixAuthEscalationAdvantage S alg L prefixDatas auth0 allowSealed decodeLimits adv ≤
+      rawBytesChainForgeAdvantage S alg L prefixDatas decodeLimits adv := by
+    rw [rawBytesPrefixAuthEscalationAdvantage, rawBytesChainForgeAdvantage,
+      ProbCompRuntime.probComp_evalDist, ProbCompRuntime.probComp_evalDist,
+      show rawBytesPrefixAuthEscalationExperiment S alg L prefixDatas auth0 allowSealed decodeLimits adv =
+        (joint >>= fun p => pure (rawBytesAuthEscalationWin S alg auth0 allowSealed decodeLimits
+          (p.1.1 ⟨0, by omega⟩).1 p.2)) by
+        simp [rawBytesPrefixAuthEscalationExperiment, joint],
+      show rawBytesChainForgeExperiment S alg L prefixDatas decodeLimits adv =
+        (joint >>= fun p => pure (rawBytesChainForgeWin S alg L decodeLimits p.1.1 p.1.2 p.2)) by
+        simp [rawBytesChainForgeExperiment, joint]]
+    refine evalDist_bind_pure_bool_le joint _ _ ?_
+    rintro ⟨⟨keys, pairs⟩, bytes'⟩ hsupp hwin
+    rw [rawBytesAuthEscalationWin, decide_eq_true_eq] at hwin
+    obtain ⟨tok', auth', idx, hparse, hadd, hallow⟩ := hwin
+    let rootPk : PublicKey := ⟨alg, (keys ⟨0, by omega⟩).1⟩
+    obtain ⟨hdecRaw, hvalid, _⟩ :=
+      parseToken_verify_sound S rootPk bytes' tok' allowSealed decodeLimits hparse
+    have hverTrue : verifyChain S.toSignatureSuite rootPk tok'.raw true = .ok () :=
+      verifyChain_allowSealed_true S rootPk tok'.raw allowSealed
+        ((verifyChain_ok_iff S rootPk tok'.raw allowSealed).mpr hvalid)
+    obtain ⟨hKeys, honestTok, hChain⟩ :
+        keys ∈ support (sampleKeyVec (L + 2) (S.algOf alg).keygen) ∧
+        ∃ honestTok, (honestTok, pairs) ∈
+          support (buildChainPrefix S alg L prefixDatas keys L (Nat.le_refl L)) := by
+      simp only [joint, mem_support_bind_iff, support_pure, Set.mem_singleton_iff] at hsupp
+      rcases hsupp with ⟨k', hk', ⟨ht, pr⟩, hbc, _, _, heq⟩
+      cases heq; exact ⟨hk', ht, hbc⟩
+    by_cases hforge : ∃ k : Fin (L + 1), chainForgeAt S alg L keys pairs tok'.raw k = true
+    · dsimp only [rawBytesChainForgeWin]
+      rw [hdecRaw, decide_eq_true_eq]
+      exact hforge
+    · have hnoForge : ∀ k : Fin (L + 1), chainForgeAt S alg L keys pairs tok'.raw k = false := by
+        intro k
+        cases hk : chainForgeAt S alg L keys pairs tok'.raw k with
+        | false => rfl
+        | true => exact absurd ⟨k, hk⟩ hforge
+      obtain ⟨hszTok, hdecTok⟩ :=
+        parseToken_blocks_decode S rootPk bytes' tok' allowSealed decodeLimits hparse
+      have hproto : ∀ i ≤ tok'.raw.blocks.size,
+          (blockAt tok'.raw i).block.size = 0 ∨ (blockAt tok'.raw i).block.get! 0 ≠ 0 :=
+        fun i hi => decodeBlock_first_byte_ne_zero _ _ _ (hdecTok i hi)
+      have hnoZeroExt : ∀ k : Fin (L + 1), 1 ≤ k.val → k.val ≤ tok'.raw.blocks.size →
+          ∀ rest, (blockAt tok'.raw k.val).block.data.toList ≠ (prefixDatas k).data.toList ++ 0 :: rest :=
+        fun k _ hkle rest => decodeBlock_not_append_zero (prefixDatas k) (blockAt tok'.raw k.val).block
+          decodeLimits decodeLimits _ _ (hdecPref k) (hdecTok k.val hkle) rest
+      obtain ⟨hlen, hpref⟩ := chain_no_forge_extracts_prefix S alg L prefixDatas keys pairs honestTok
+        hKeys hChain hSignFromSk tok'.raw hverTrue hproto hnoAlg hnoZeroExt hnoForge
+      exact absurd
+        (parseToken_same_prefix_implies_honest_allow S rootPk L prefixDatas prefixBlks
+          auth0 authHonest allowSealed decodeLimits bytes' tok' auth' idx hLen hdecPref
+          hloadHonest hcap hres hnoPk hffi hparse hlen (fun k => ⟨(hpref k).1, (hpref k).2.2⟩) hadd hallow)
+        (hdeny idx)
+  exact hle.trans (biscuit_raw_bytes_unforgeable S alg L prefixDatas decodeLimits hSignFromSk adv)
+
+end PrefixEndToEnd
+
+/-! ## 7. Adaptive Multi-Token & Third-Party End-to-End Theorems over Raw Wire Bytes -/
+
+section AdaptiveUnifiedEndToEnd
+
+open scoped Classical
+
+/-- Adaptive root-token minting oracle returning serialized wire bytes (`Option ByteArray`). -/
+abbrev RawRootMintOracleSpec : OracleSpec RootMintReq := RootMintReq →ₒ Option ByteArray
+
+/-- Raw-byte adversary with adaptive access to serialized root-token minting and third-party oracles. -/
+structure RawBytesAdaptiveRootAndTpAdversary where
+  main (rootPk extPk : ByteArray) :
+    OracleComp (unifSpec + (RawRootMintOracleSpec + ThirdPartyOracleSpec)) ByteArray
+
+/-- Adaptive `(L + 1)`-block chain-minting oracle returning serialized wire bytes (`Option ByteArray`). -/
+abbrev RawChainMintOracleSpec (L : ℕ) : OracleSpec (Fin (L + 1) → ByteArray) :=
+  (Fin (L + 1) → ByteArray) →ₒ Option ByteArray
+
+/-- Raw-byte adversary with adaptive access to serialized `(L + 1)`-block chain-minting and third-party oracles. -/
+structure RawBytesAdaptiveChainAndTpAdversary (L : ℕ) where
+  main (rootPk extPk : ByteArray) :
+    OracleComp (unifSpec + (RawChainMintOracleSpec L + ThirdPartyOracleSpec)) ByteArray
+
+private def liftRawMintImpl (Req : Type) :
+    QueryImpl (unifSpec + ((Req →ₒ Option ByteArray) + ThirdPartyOracleSpec))
+      (OracleComp (unifSpec + ((Req →ₒ Option RawToken) + ThirdPartyOracleSpec))) :=
+  let hUnif : QueryImpl unifSpec
+      (OracleComp (unifSpec + ((Req →ₒ Option RawToken) + ThirdPartyOracleSpec))) :=
+    ⟨fun n => (unifSpec + ((Req →ₒ Option RawToken) + ThirdPartyOracleSpec)).query (Sum.inl n)⟩
+  let hMint : QueryImpl (Req →ₒ Option ByteArray)
+      (OracleComp (unifSpec + ((Req →ₒ Option RawToken) + ThirdPartyOracleSpec))) :=
+    ⟨fun req => do
+      let tok? ← (unifSpec + ((Req →ₒ Option RawToken) + ThirdPartyOracleSpec)).query (Sum.inr (Sum.inl req))
+      pure (tok?.map encodeRawToken)⟩
+  let hTp : QueryImpl ThirdPartyOracleSpec
+      (OracleComp (unifSpec + ((Req →ₒ Option RawToken) + ThirdPartyOracleSpec))) :=
+    ⟨fun q => (unifSpec + ((Req →ₒ Option RawToken) + ThirdPartyOracleSpec)).query (Sum.inr (Sum.inr q))⟩
+  hUnif + (hMint + hTp)
+
+/-- Lift a raw-byte adaptive root-minting + third-party adversary to `AdaptiveRootAndThirdPartyAdversary`,
+    serializing oracle replies via `encodeRawToken` and decoding the final bytes via `decodeRawTokenOrDummy`. -/
+def liftRawAdaptiveRootAndTpAdv (limits : DecodeLimits)
+    (adv : RawBytesAdaptiveRootAndTpAdversary) : AdaptiveRootAndThirdPartyAdversary where
+  main rootPk extPk :=
+    (fun bs => decodeRawTokenOrDummy bs limits) <$>
+      simulateQ (liftRawMintImpl RootMintReq) (adv.main rootPk extPk)
+
+/-- Lift a raw-byte adaptive `(L + 1)`-block chain-minting + third-party adversary to
+    `AdaptiveChainAndThirdPartyAdversary L`, serializing oracle replies via `encodeRawToken`
+    and decoding the final bytes via `decodeRawTokenOrDummy`. -/
+def liftRawAdaptiveChainAndTpAdv (L : ℕ) (limits : DecodeLimits)
+    (adv : RawBytesAdaptiveChainAndTpAdversary L) : AdaptiveChainAndThirdPartyAdversary L where
+  main rootPk extPk :=
+    (fun bs => decodeRawTokenOrDummy bs limits) <$>
+      simulateQ (liftRawMintImpl (Fin (L + 1) → ByteArray)) (adv.main rootPk extPk)
+
+private theorem sampleKeyVec_mem_support_iff (samp : ProbComp (ByteArray × ByteArray)) :
+    ∀ (n : ℕ) (keys : Fin n → ByteArray × ByteArray),
+      keys ∈ support (sampleKeyVec n samp) ↔ ∀ j : Fin n, keys j ∈ support samp
+  | 0, keys => by
+      simp only [sampleKeyVec, support_pure, Set.mem_singleton_iff]
+      exact ⟨fun _ j => j.elim0, fun _ => funext fun j => j.elim0⟩
+  | n + 1, keys => by
+      simp only [sampleKeyVec, mem_support_bind_iff, support_pure, Set.mem_singleton_iff]
+      constructor
+      · rintro ⟨x, hx, f, hf, rfl⟩ j
+        refine Fin.cases ?_ ?_ j
+        · simpa using hx
+        · intro j'; simpa using (sampleKeyVec_mem_support_iff samp n f).mp hf j'
+      · intro h
+        refine ⟨keys 0, h 0, fun j => keys j.succ,
+          (sampleKeyVec_mem_support_iff samp n _).mpr fun j => h j.succ, ?_⟩
+        funext j
+        refine Fin.cases rfl (fun _ => rfl) j
+
+private theorem chainKeysOf_mem_sampleKeyVec (samp : ProbComp (ByteArray × ByteArray))
+    {L Q : ℕ} {unexp : Fin (1 + Q * L) → ByteArray × ByteArray}
+    {tail : Fin Q → ByteArray × ByteArray}
+    (hUnexp : unexp ∈ support (sampleKeyVec (1 + Q * L) samp))
+    (hTail : tail ∈ support (sampleKeyVec Q samp))
+    (q : Fin Q) :
+    chainKeysOf unexp tail q ∈ support (sampleKeyVec (L + 2) samp) := by
+  have hu := (sampleKeyVec_mem_support_iff samp (1 + Q * L) unexp).mp hUnexp
+  have ht := (sampleKeyVec_mem_support_iff samp Q tail).mp hTail
+  refine (sampleKeyVec_mem_support_iff samp (L + 2) _).mpr fun j => ?_
+  dsimp only [chainKeysOf]
+  split
+  · exact hu ⟨0, by omega⟩
+  · split
+    · exact hu _
+    · exact ht q
+
+private theorem decodeRawTokenOrDummy_eq_of_parseToken {ι : Type} {spec : OracleSpec ι}
+    (S : DeterministicSuite spec) (rootPk : PublicKey) (bytes' : ByteArray)
+    (tok' : Token) (allowSealed : Bool) (limits : DecodeLimits)
+    (hparse : Biscuit.parseToken S.toSignatureSuite rootPk bytes' allowSealed limits = .ok tok') :
+    decodeRawTokenOrDummy bytes' limits = tok'.raw := by
+  have ⟨hdec, _, _⟩ := parseToken_verify_sound S rootPk bytes' tok' allowSealed limits hparse
+  simp [decodeRawTokenOrDummy, hdec]
+
+/-! ### 7a. Theorem 2 & Theorem 2b: Unbounded Adaptive Root Minting (+ Third-Party) -/
+
+/-- Raw-byte winning condition for Model 1 authorization escalation: `bytes'` passes
+    `Biscuit.parseToken → Authorizer.addToken → Authorizer.authorize = .allow idx` without
+    carrying any legally-queried `extPk` third-party endorsement on a suffix block `m > 0`. -/
+noncomputable def rawBytesAdaptiveRootAndTpAuthWin (S : DeterministicSuite unifSpec)
+    (alg extAlg : Algorithm) (auth0 : ByteArray → Authorizer)
+    (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (rootPk extPk : ByteArray) (tpQueried : List (ByteArray × Signature))
+    (bytes' : ByteArray) : Bool :=
+  decide (∃ (tok' : Token) (auth' : Authorizer) (idx : Nat),
+    Biscuit.parseToken S.toSignatureSuite ⟨alg, rootPk⟩ bytes' allowSealed decodeLimits = .ok tok' ∧
+    (auth0 extPk).addToken tok' = .ok auth' ∧
+    auth'.authorize = .allow idx ∧
+    noQueriedSuffixExt 0 ⟨extAlg, extPk⟩ tpQueried tok'.raw)
+
+/-- Advantage in the raw-byte unbounded adaptive root-minting + third-party authorization experiment. -/
+noncomputable def rawBytesAdaptiveRootAndTpAuthAdvantage (S : DeterministicSuite unifSpec)
+    (alg extAlg : Algorithm) (auth0 : ByteArray → Authorizer)
+    (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (admissibleMint : ByteArray → Bool) (admissible3P : ByteArray × Signature → Bool)
+    (adv : RawBytesAdaptiveRootAndTpAdversary) : ℝ≥0∞ :=
+  ProbCompRuntime.probComp.evalDist (do
+    let t ← adaptiveRootMintAndTpTranscriptGen S alg extAlg admissibleMint admissible3P
+      (fun r e => simulateQ (liftRawMintImpl RootMintReq) (adv.main r e))
+    pure (rawBytesAdaptiveRootAndTpAuthWin S alg extAlg auth0 allowSealed decodeLimits
+      t.1 t.2.1 t.2.2.2.1 t.2.2.2.2)) {true}
+
+/-- **Theorem 2 — Adaptive Root Minting + Third-Party End-to-End Unforgeability (tight `1× + 1×`)**:
+    Against unbounded adaptive minting of denied authority tokens (returned as serialized wire bytes)
+    and a guarded third-party oracle for `⟨extAlg, extPk⟩`, where `auth0 extPk` may freely declare
+    `trusting authority` and `trusting {extPk}`, escalating any token to `.allow idx` without a
+    legally-queried `extPk` block on its suffix reduces tightly (`1× + 1×`) to EUF-CMA under
+    `rootPk` and `extPk`. -/
+theorem biscuit_adaptive_root_mint_end_to_end_unforgeable
+    (S : DeterministicSuite unifSpec) (alg extAlg : Algorithm)
+    (auth0 : ByteArray → Authorizer) (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (admissibleMint : ByteArray → Bool) (admissible3P : ByteArray × Signature → Bool)
+    (hadmMint : ∀ (extPk authData : ByteArray), admissibleMint authData = true →
+      ∃ (authBlk : Protobuf.Block) (authHonest : Authorizer),
+        decodeBlock authData decodeLimits = .ok authBlk ∧
+        loadAuthorityBlock (auth0 extPk) authBlk = .ok authHonest ∧
+        AuthorizerResolved authHonest ∧
+        AuthorizerPublicKeyScopesIn authHonest [⟨extAlg, extPk⟩] ∧
+        FfiSymsOk authHonest.symbols (auth0 extPk).ffi ∧
+        ∀ idx, authHonest.authorize ≠ .allow idx)
+    (hadm3P : ∀ d ps, admissible3P (d, ps) = true →
+      NoSublist (tagPrefixList "PREVSIG") d.data.toList ∧
+      ∃ blk, decodeBlock d decodeLimits = .ok blk)
+    (hcap : ∀ extPk, StepCapOk (auth0 extPk).limits.maxSteps 0)
+    (adv : RawBytesAdaptiveRootAndTpAdversary) :
+    rawBytesAdaptiveRootAndTpAuthAdvantage S alg extAlg auth0 allowSealed decodeLimits
+        admissibleMint admissible3P adv ≤
+      SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+        (adaptiveRootMintReduction S alg extAlg admissibleMint admissible3P
+          (liftRawAdaptiveRootAndTpAdv decodeLimits adv)) +
+      SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+        (adaptiveRootTpReduction S alg extAlg admissibleMint admissible3P
+          (liftRawAdaptiveRootAndTpAdv decodeLimits adv)) := by
+  let runRaw := fun r e => simulateQ (liftRawMintImpl RootMintReq) (adv.main r e)
+  have hStep :
+      rawBytesAdaptiveRootAndTpAuthAdvantage S alg extAlg auth0 allowSealed decodeLimits
+          admissibleMint admissible3P adv ≤
+        ProbCompRuntime.probComp.evalDist (do
+          let t ← adaptiveRootMintAndTpTranscript S alg extAlg admissibleMint admissible3P
+            (liftRawAdaptiveRootAndTpAdv decodeLimits adv)
+          pure (adaptiveRootMintAndTpWin S alg extAlg t.1 t.2.1 t.2.2.1 t.2.2.2.1 t.2.2.2.2)) {true} := by
+    rw [rawBytesAdaptiveRootAndTpAuthAdvantage,
+      show liftRawAdaptiveRootAndTpAdv decodeLimits adv =
+        ⟨fun r e => (fun bs => decodeRawTokenOrDummy bs decodeLimits) <$> runRaw r e⟩ from rfl,
+      adaptiveRootMintAndTpTranscript_map_gen]
+    simp only [map_eq_bind_pure_comp, Function.comp_def, bind_assoc, pure_bind,
+      ProbCompRuntime.probComp_evalDist]
+    refine evalDist_bind_pure_bool_le _ _ _ ?_
+    rintro ⟨rootPk, extPk, mintedAuth, tpQueried, bytes'⟩ hsupp hwin
+    rw [rawBytesAdaptiveRootAndTpAuthWin, decide_eq_true_eq] at hwin
+    obtain ⟨tok', auth', idx, hparse, hadd, hallow, hnoQ⟩ := hwin
+    have hrawEq := decodeRawTokenOrDummy_eq_of_parseToken S ⟨alg, rootPk⟩ bytes' tok' allowSealed decodeLimits hparse
+    rw [hrawEq, adaptiveRootMintAndTpWin, decide_eq_true_eq]
+    obtain ⟨hMintAdm, hTpAdm⟩ := adaptiveRootMintAndTpTranscriptGen_support_inv
+      S alg extAlg admissibleMint admissible3P runRaw hsupp
+    obtain ⟨_, hvalid, _⟩ := parseToken_verify_sound S ⟨alg, rootPk⟩ bytes' tok' allowSealed decodeLimits hparse
+    have hverTrue : verifyChain S.toSignatureSuite ⟨alg, rootPk⟩ tok'.raw true = .ok () :=
+      verifyChain_allowSealed_true S ⟨alg, rootPk⟩ tok'.raw allowSealed
+        ((verifyChain_ok_iff S ⟨alg, rootPk⟩ tok'.raw allowSealed).mpr hvalid)
+    obtain ⟨_, hdecTok⟩ := parseToken_blocks_decode S ⟨alg, rootPk⟩ bytes' tok' allowSealed decodeLimits hparse
+    by_cases hmem : tok'.raw.authority.block ∈ mintedAuth
+    · right
+      obtain ⟨authBlk, authHonest, hdecAuth, hloadAuth, hres, hpkIn, hffi, hdeny⟩ :=
+        hadmMint extPk tok'.raw.authority.block (hMintAdm _ hmem)
+      have hloadPref : loadPrefixBlocks (auth0 extPk) [authBlk] = .ok authHonest := by
+        rw [loadPrefixBlocks_singleton_eq]; exact hloadAuth
+      rcases parseToken_same_prefix_implies_honest_allow_or_suffix_extKey S ⟨alg, rootPk⟩ 0
+          (fun _ => tok'.raw.authority.block) [authBlk] [⟨extAlg, extPk⟩]
+          (auth0 extPk) authHonest allowSealed decodeLimits bytes' tok' auth' idx rfl
+          (fun _ => by simp; exact hdecAuth)
+          hloadPref (hcap extPk) hres hpkIn hffi hparse (Nat.zero_le _)
+          (fun k => ⟨by simp [blockAt], by simp [blockAt, hvalid.1.2]⟩)
+          hadd hallow with hall | ⟨m, hmPos, hmLe, ext, hext, hpkMem⟩
+      · exact absurd hall (hdeny idx)
+      · have hpkEq : ext.publicKey = ⟨extAlg, extPk⟩ := by simpa using hpkMem
+        have hps : prevSigAt tok'.raw m = some (blockAt tok'.raw (m - 1)).signature := by
+          have hsucc : m = (m - 1) + 1 := by omega
+          conv_lhs => rw [hsucc]
+          exact prevSigAt_succ tok'.raw (m - 1)
+        refine ⟨hverTrue, ?_, m, by omega, hmLe, ext, (blockAt tok'.raw (m - 1)).signature,
+          hext, hpkEq, hps, hnoQ m hmPos hmLe ext _ hext hpkEq hps⟩
+        intro q hq
+        obtain ⟨hns, blkQ, hdecQ⟩ := hadm3P q.1 q.2 (hTpAdm q hq)
+        exact ⟨hns, fun i _ hile _ _ _ rest =>
+          decodeBlock_not_append_zero q.1 (blockAt tok'.raw i).block
+            decodeLimits decodeLimits blkQ _ hdecQ (hdecTok i hile) rest⟩
+    · left
+      exact ⟨hverTrue, decodeBlock_first_byte_ne_zero _ _ _ (hdecTok 0 (Nat.zero_le _)), hmem⟩
+  exact hStep.trans (adaptive_root_mint_and_tp_unforgeable S alg extAlg admissibleMint admissible3P
+    (liftRawAdaptiveRootAndTpAdv decodeLimits adv))
+
+/-- Advantage in the raw-byte unbounded adaptive root-minting experiment (no `.publicKey` scopes). -/
+noncomputable def rawBytesAdaptiveRootNoTpAuthAdvantage (S : DeterministicSuite unifSpec)
+    (alg extAlg : Algorithm) (auth0 : Authorizer)
+    (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (admissibleMint : ByteArray → Bool) (admissible3P : ByteArray × Signature → Bool)
+    (adv : RawBytesAdaptiveRootAndTpAdversary) : ℝ≥0∞ :=
+  ProbCompRuntime.probComp.evalDist (do
+    let t ← adaptiveRootMintAndTpTranscriptGen S alg extAlg admissibleMint admissible3P
+      (fun r e => simulateQ (liftRawMintImpl RootMintReq) (adv.main r e))
+    pure (rawBytesAuthEscalationWin S alg auth0 allowSealed decodeLimits t.1 t.2.2.2.2)) {true}
+
+/-- **Theorem 2b — Pure No-3P Adaptive Root Minting End-to-End Unforgeability (tight unbounded `1×`)**:
+    When every admitted authority block yields an `AuthorizerNoPublicKeyScopes` authorizer
+    (arbitrary `trusting authority` and `trusting previous` scopes), NO adversary can produce raw
+    wire bytes passing `Biscuit.parseToken → Authorizer.addToken → Authorizer.authorize = .allow idx`
+    (unconditionally, with no `noQueriedSuffixExt` restriction), except with tight `1×` EUF-CMA
+    advantage under `rootPk`. -/
+theorem biscuit_adaptive_root_mint_no_tp_end_to_end_unforgeable
+    (S : DeterministicSuite unifSpec) (alg extAlg : Algorithm)
+    (auth0 : Authorizer) (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (admissibleMint : ByteArray → Bool) (admissible3P : ByteArray × Signature → Bool)
+    (hadmMint : ∀ authData : ByteArray, admissibleMint authData = true →
+      ∃ (authBlk : Protobuf.Block) (authHonest : Authorizer),
+        decodeBlock authData decodeLimits = .ok authBlk ∧
+        loadAuthorityBlock auth0 authBlk = .ok authHonest ∧
+        AuthorizerResolved authHonest ∧
+        AuthorizerNoPublicKeyScopes authHonest ∧
+        FfiSymsOk authHonest.symbols auth0.ffi ∧
+        ∀ idx, authHonest.authorize ≠ .allow idx)
+    (hcap : StepCapOk auth0.limits.maxSteps 0)
+    (adv : RawBytesAdaptiveRootAndTpAdversary) :
+    rawBytesAdaptiveRootNoTpAuthAdvantage S alg extAlg auth0 allowSealed decodeLimits
+        admissibleMint admissible3P adv ≤
+      SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+        (adaptiveRootMintReduction S alg extAlg admissibleMint admissible3P
+          (liftRawAdaptiveRootAndTpAdv decodeLimits adv)) := by
+  let runRaw := fun r e => simulateQ (liftRawMintImpl RootMintReq) (adv.main r e)
+  let winTok : ByteArray → ByteArray → List ByteArray → List (ByteArray × Signature) → RawToken → Bool :=
+    fun r _ m _ tk => decide (adaptiveRootForgeEvent S alg r m tk)
+  have hStep :
+      rawBytesAdaptiveRootNoTpAuthAdvantage S alg extAlg auth0 allowSealed decodeLimits
+          admissibleMint admissible3P adv ≤
+        ProbCompRuntime.probComp.evalDist (do
+          let t ← adaptiveRootMintAndTpTranscript S alg extAlg admissibleMint admissible3P
+            (liftRawAdaptiveRootAndTpAdv decodeLimits adv)
+          pure (winTok t.1 t.2.1 t.2.2.1 t.2.2.2.1 t.2.2.2.2)) {true} := by
+    rw [rawBytesAdaptiveRootNoTpAuthAdvantage,
+      show liftRawAdaptiveRootAndTpAdv decodeLimits adv =
+        ⟨fun r e => (fun bs => decodeRawTokenOrDummy bs decodeLimits) <$> runRaw r e⟩ from rfl,
+      adaptiveRootMintAndTpTranscript_map_gen]
+    simp only [map_eq_bind_pure_comp, Function.comp_def, bind_assoc, pure_bind,
+      ProbCompRuntime.probComp_evalDist]
+    refine evalDist_bind_pure_bool_le _ _ _ ?_
+    rintro ⟨rootPk, extPk, mintedAuth, tpQueried, bytes'⟩ hsupp hwin
+    rw [rawBytesAuthEscalationWin, decide_eq_true_eq] at hwin
+    obtain ⟨tok', auth', idx, hparse, hadd, hallow⟩ := hwin
+    have hrawEq := decodeRawTokenOrDummy_eq_of_parseToken S ⟨alg, rootPk⟩ bytes' tok' allowSealed decodeLimits hparse
+    rw [hrawEq]; dsimp only [winTok]; rw [decide_eq_true_eq]
+    obtain ⟨hMintAdm, _⟩ := adaptiveRootMintAndTpTranscriptGen_support_inv
+      S alg extAlg admissibleMint admissible3P runRaw hsupp
+    obtain ⟨_, hvalid, _⟩ := parseToken_verify_sound S ⟨alg, rootPk⟩ bytes' tok' allowSealed decodeLimits hparse
+    have hverTrue : verifyChain S.toSignatureSuite ⟨alg, rootPk⟩ tok'.raw true = .ok () :=
+      verifyChain_allowSealed_true S ⟨alg, rootPk⟩ tok'.raw allowSealed
+        ((verifyChain_ok_iff S ⟨alg, rootPk⟩ tok'.raw allowSealed).mpr hvalid)
+    obtain ⟨_, hdecTok⟩ := parseToken_blocks_decode S ⟨alg, rootPk⟩ bytes' tok' allowSealed decodeLimits hparse
+    by_cases hmem : tok'.raw.authority.block ∈ mintedAuth
+    · obtain ⟨authBlk, authHonest, hdecAuth, hloadAuth, hres, hnoPk, hffi, hdeny⟩ :=
+        hadmMint tok'.raw.authority.block (hMintAdm _ hmem)
+      have hloadPref : loadPrefixBlocks auth0 [authBlk] = .ok authHonest := by
+        rw [loadPrefixBlocks_singleton_eq]; exact hloadAuth
+      exact absurd
+        (parseToken_same_prefix_implies_honest_allow S ⟨alg, rootPk⟩ 0
+          (fun _ => tok'.raw.authority.block) [authBlk] auth0 authHonest allowSealed decodeLimits
+          bytes' tok' auth' idx rfl
+          (fun _ => by simp; exact hdecAuth)
+          hloadPref hcap hres hnoPk hffi hparse (Nat.zero_le _)
+          (fun k => ⟨by simp [blockAt], by simp [blockAt, hvalid.1.2]⟩)
+          hadd hallow)
+        (hdeny idx)
+    · exact ⟨hverTrue, decodeBlock_first_byte_ne_zero _ _ _ (hdecTok 0 (Nat.zero_le _)), hmem⟩
+  exact hStep.trans (adaptive_root_mint_bound S alg extAlg admissibleMint admissible3P
+    (liftRawAdaptiveRootAndTpAdv decodeLimits adv) winTok
+    (fun _ _ _ _ _ _ hw => of_decide_eq_true hw))
+
+/-! ### 7b. Theorem 3 & Theorem 3b: `Q`-Query Adaptive `(L + 1)`-Block Chain Minting (+ Third-Party) -/
+
+/-- Raw-byte winning condition for Model 2 authorization escalation: `bytes'` passes
+    `Biscuit.parseToken → Authorizer.addToken → Authorizer.authorize = .allow idx` without
+    carrying any legally-queried `extPk` third-party endorsement on a suffix block `m > L`. -/
+noncomputable def rawBytesUnifiedMultiblockAuthWin (S : DeterministicSuite unifSpec)
+    (alg extAlg : Algorithm) (L : ℕ) (auth0 : ByteArray → Authorizer)
+    (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (rootPk extPk : ByteArray) (tpQueried : List (ByteArray × Signature))
+    (bytes' : ByteArray) : Bool :=
+  decide (∃ (tok' : Token) (auth' : Authorizer) (idx : Nat),
+    Biscuit.parseToken S.toSignatureSuite ⟨alg, rootPk⟩ bytes' allowSealed decodeLimits = .ok tok' ∧
+    (auth0 extPk).addToken tok' = .ok auth' ∧
+    auth'.authorize = .allow idx ∧
+    noQueriedSuffixExt L ⟨extAlg, extPk⟩ tpQueried tok'.raw)
+
+/-- Advantage in the unified raw-byte `Q`-query adaptive `(L + 1)`-block chain-minting +
+    third-party authorization experiment. -/
+noncomputable def rawBytesUnifiedMultiblockAuthAdvantage (S : DeterministicSuite unifSpec)
+    (alg extAlg : Algorithm) (L Q : ℕ) (auth0 : ByteArray → Authorizer)
+    (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (admissibleChain : (Fin (L + 1) → ByteArray) → Bool)
+    (admissible3P : ByteArray × Signature → Bool)
+    (adv : RawBytesAdaptiveChainAndTpAdversary L) : ℝ≥0∞ :=
+  ProbCompRuntime.probComp.evalDist (do
+    let t ← adaptiveChainMintAndTpTranscriptGen S alg extAlg L Q admissibleChain admissible3P
+      (fun r e => simulateQ (liftRawMintImpl (Fin (L + 1) → ByteArray)) (adv.main r e))
+    pure (rawBytesUnifiedMultiblockAuthWin S alg extAlg L auth0 allowSealed decodeLimits
+      (t.1 ⟨0, by omega⟩).1 t.2.2.1 t.2.2.2.2.1 t.2.2.2.2.2)) {true}
+
+/-- **Theorem 3 — Master Unified End-to-End Authorization Unforgeability**:
+    Simultaneously combines over serialized raw wire bytes
+    (`Biscuit.parseToken → Authorizer.addToken → Authorizer.authorize`):
+    1. `Q`-query adaptive `(L + 1)`-block chain minting with exposed `.nextSecret` tail keys,
+    2. simultaneous guarded third-party signing oracle for `⟨extAlg, extPk⟩`,
+    3. arbitrary `trusting authority`, `trusting previous` (across `0 .. L`), and
+       `trusting {extPk}` scopes across `auth0 extPk` and blocks `0 .. L`,
+    with no `AuthorizerAuthorityScoped`, no `\0ALGORITHM` restriction on block `0`, and no
+    `NoSublist` hypothesis on adversarial blocks or signatures. -/
+theorem biscuit_unified_multiblock_oracle_end_to_end_unforgeable
+    (S : DeterministicSuite unifSpec) (alg extAlg : Algorithm) (L Q : ℕ)
+    (auth0 : ByteArray → Authorizer) (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (admissibleChain : (Fin (L + 1) → ByteArray) → Bool)
+    (admissible3P : ByteArray × Signature → Bool)
+    (hadmChain : ∀ (extPk : ByteArray) (datas : Fin (L + 1) → ByteArray),
+      admissibleChain datas = true →
+      ∃ (prefixBlks : List Protobuf.Block) (authHonest : Authorizer)
+        (_ : prefixBlks.length = L + 1),
+        (∀ k : Fin (L + 1), decodeBlock (datas k) decodeLimits = .ok (prefixBlks[k.val]'(by omega))) ∧
+        (∀ k : Fin (L + 1), 1 ≤ k.val →
+          NoSublist (tagPrefixList "ALGORITHM") (datas k).data.toList) ∧
+        loadPrefixBlocks (auth0 extPk) prefixBlks = .ok authHonest ∧
+        AuthorizerResolved authHonest ∧
+        AuthorizerPublicKeyScopesIn authHonest [⟨extAlg, extPk⟩] ∧
+        FfiSymsOk authHonest.symbols (auth0 extPk).ffi ∧
+        ∀ idx, authHonest.authorize ≠ .allow idx)
+    (hadm3P : ∀ d ps, admissible3P (d, ps) = true →
+      NoSublist (tagPrefixList "PREVSIG") d.data.toList ∧
+      ∃ blk, decodeBlock d decodeLimits = .ok blk)
+    (hcap : ∀ extPk, StepCapOk (auth0 extPk).limits.maxSteps 0)
+    (hSignFromSk : ∀ pk sk, S.publicOfSk alg sk = some pk →
+      ∀ msg σ, σ ∈ support ((S.algOf alg).sign pk sk msg) → S.verifyFn alg pk msg σ = true)
+    (adv : RawBytesAdaptiveChainAndTpAdversary L) :
+    rawBytesUnifiedMultiblockAuthAdvantage S alg extAlg L Q auth0 allowSealed decodeLimits
+        admissibleChain admissible3P adv ≤
+      (1 + Q * L : ℝ≥0∞) *
+        SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+          (adaptiveChainReduction S alg extAlg L Q admissibleChain admissible3P
+            (liftRawAdaptiveChainAndTpAdv L decodeLimits adv)) +
+      SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+        (adaptiveChainTpReduction S alg extAlg L Q admissibleChain admissible3P
+          (liftRawAdaptiveChainAndTpAdv L decodeLimits adv)) := by
+  let runRaw := fun r e => simulateQ (liftRawMintImpl (Fin (L + 1) → ByteArray)) (adv.main r e)
+  have hStep :
+      rawBytesUnifiedMultiblockAuthAdvantage S alg extAlg L Q auth0 allowSealed decodeLimits
+          admissibleChain admissible3P adv ≤
+        ProbCompRuntime.probComp.evalDist (do
+          let t ← adaptiveChainMintAndTpTranscript S alg extAlg L Q admissibleChain admissible3P
+            (liftRawAdaptiveChainAndTpAdv L decodeLimits adv)
+          pure (adaptiveChainMintAndTpWin S alg extAlg t.1 t.2.1 t.2.2.1 t.2.2.2.1 t.2.2.2.2.1 t.2.2.2.2.2)) {true} := by
+    rw [rawBytesUnifiedMultiblockAuthAdvantage,
+      show liftRawAdaptiveChainAndTpAdv L decodeLimits adv =
+        ⟨fun r e => (fun bs => decodeRawTokenOrDummy bs decodeLimits) <$> runRaw r e⟩ from rfl,
+      adaptiveChainMintAndTpTranscript_map_gen]
+    simp only [map_eq_bind_pure_comp, Function.comp_def, bind_assoc, pure_bind,
+      ProbCompRuntime.probComp_evalDist]
+    refine evalDist_bind_pure_bool_le _ _ _ ?_
+    rintro ⟨unexp, tail, extPk, minted, tpQueried, bytes'⟩ hsupp hwin
+    rw [rawBytesUnifiedMultiblockAuthWin, decide_eq_true_eq] at hwin
+    obtain ⟨tok', auth', idx, hparse, hadd, hallow, hnoQ⟩ := hwin
+    let rootPk : PublicKey := ⟨alg, (unexp ⟨0, by omega⟩).1⟩
+    have hrawEq := decodeRawTokenOrDummy_eq_of_parseToken S rootPk bytes' tok' allowSealed decodeLimits hparse
+    rw [hrawEq, adaptiveChainMintAndTpWin, decide_eq_true_eq]
+    obtain ⟨hUnexp, hTail, hChainAdm, hChainWit, hTpAdm⟩ :=
+      adaptiveChainMintAndTpTranscriptGen_support_inv
+        S alg extAlg L Q admissibleChain admissible3P runRaw hsupp
+    obtain ⟨_, hvalid, _⟩ := parseToken_verify_sound S rootPk bytes' tok' allowSealed decodeLimits hparse
+    have hverTrue : verifyChain S.toSignatureSuite rootPk tok'.raw true = .ok () :=
+      verifyChain_allowSealed_true S rootPk tok'.raw allowSealed
+        ((verifyChain_ok_iff S rootPk tok'.raw allowSealed).mpr hvalid)
+    obtain ⟨_, hdecTok⟩ := parseToken_blocks_decode S rootPk bytes' tok' allowSealed decodeLimits hparse
+    obtain ⟨msg0, hmsg0, _⟩ := hvalid.2.1 0 (Nat.zero_le _)
+    by_cases hmatch0 : ∃ e ∈ minted, msg0 = (e.pairs ⟨0, by omega⟩).1
+    · obtain ⟨e, heM, heMsg0⟩ := hmatch0
+      by_cases hatt : ∃ k : Fin L,
+          chainForgeAt S alg L (chainKeysOf unexp tail e.qIdx) e.pairs tok'.raw k.succ = true
+      · exact .inl ⟨hverTrue, .inr ⟨e, heM, hatt⟩⟩
+      · right
+        have hnoForge : ∀ k : Fin (L + 1),
+            chainForgeAt S alg L (chainKeysOf unexp tail e.qIdx) e.pairs tok'.raw k = false := by
+          intro k
+          refine Fin.cases ?_ ?_ k
+          · cases hk0 : chainForgeAt S alg L (chainKeysOf unexp tail e.qIdx) e.pairs tok'.raw 0 with
+            | false => rfl
+            | true =>
+                rw [chainForgeAt, decide_eq_true_eq] at hk0
+                rcases hk0.2 with ⟨_, _, m', hm', hne⟩ | ⟨heqSz, _⟩
+                · simp only [Fin.val_zero] at hm'; rw [hmsg0] at hm'; cases hm'; exact absurd heMsg0 hne
+                · simp at heqSz
+          · intro k'
+            cases hk' : chainForgeAt S alg L (chainKeysOf unexp tail e.qIdx) e.pairs tok'.raw k'.succ with
+            | false => rfl
+            | true => exact absurd ⟨k', hk'⟩ hatt
+        obtain ⟨prefixBlks, authHonest, hLen, hdecPref, hnoAlg, hloadHonest, hres, hpkIn, hffi, hdeny⟩ :=
+          hadmChain extPk e.datas (hChainAdm e heM)
+        obtain ⟨honTok, hbc⟩ := hChainWit e heM
+        have hKeys := chainKeysOf_mem_sampleKeyVec (S.algOf alg).keygen hUnexp hTail e.qIdx
+        have hKeys0 : (chainKeysOf unexp tail e.qIdx ⟨0, by omega⟩).1 = (unexp ⟨0, by omega⟩).1 := by
+          simp [chainKeysOf]
+        have hver' : verifyChain S.toSignatureSuite
+            ⟨alg, (chainKeysOf unexp tail e.qIdx ⟨0, by omega⟩).1⟩ tok'.raw true = .ok () := by
+          rwa [hKeys0]
+        have hproto : ∀ i ≤ tok'.raw.blocks.size,
+            (blockAt tok'.raw i).block.size = 0 ∨ (blockAt tok'.raw i).block.get! 0 ≠ 0 :=
+          fun i hi => decodeBlock_first_byte_ne_zero _ _ _ (hdecTok i hi)
+        have hnoZeroExt : ∀ k : Fin (L + 1), 1 ≤ k.val → k.val ≤ tok'.raw.blocks.size →
+            ∀ rest, (blockAt tok'.raw k.val).block.data.toList ≠ (e.datas k).data.toList ++ 0 :: rest :=
+          fun k _ hkle rest => decodeBlock_not_append_zero (e.datas k) (blockAt tok'.raw k.val).block
+            decodeLimits decodeLimits _ _ (hdecPref k) (hdecTok k.val hkle) rest
+        obtain ⟨hlen, hpref⟩ := chain_no_forge_extracts_prefix S alg L e.datas
+          (chainKeysOf unexp tail e.qIdx) e.pairs honTok hKeys hbc hSignFromSk tok'.raw
+          hver' hproto hnoAlg hnoZeroExt hnoForge
+        rcases parseToken_same_prefix_implies_honest_allow_or_suffix_extKey S rootPk L e.datas
+            prefixBlks [⟨extAlg, extPk⟩] (auth0 extPk) authHonest allowSealed decodeLimits
+            bytes' tok' auth' idx hLen hdecPref hloadHonest (hcap extPk) hres hpkIn hffi hparse
+            hlen (fun k => ⟨(hpref k).1, (hpref k).2.2⟩) hadd hallow with hall | ⟨m, hmGt, hmLe, ext, hext, hpkMem⟩
+        · exact absurd hall (hdeny idx)
+        · have hpkEq : ext.publicKey = ⟨extAlg, extPk⟩ := by simpa using hpkMem
+          have hps : prevSigAt tok'.raw m = some (blockAt tok'.raw (m - 1)).signature := by
+            have hsucc : m = (m - 1) + 1 := by omega
+            conv_lhs => rw [hsucc]
+            exact prevSigAt_succ tok'.raw (m - 1)
+          refine ⟨hverTrue, ?_, m, by omega, hmLe, ext, (blockAt tok'.raw (m - 1)).signature,
+            hext, hpkEq, hps, hnoQ m hmGt hmLe ext _ hext hpkEq hps⟩
+          intro q hq
+          obtain ⟨hns, blkQ, hdecQ⟩ := hadm3P q.1 q.2 (hTpAdm q hq)
+          exact ⟨hns, fun i _ hile _ _ _ rest =>
+            decodeBlock_not_append_zero q.1 (blockAt tok'.raw i).block
+              decodeLimits decodeLimits blkQ _ hdecQ (hdecTok i hile) rest⟩
+    · left
+      exact ⟨hverTrue, .inl ⟨msg0, hmsg0, fun e heM heq => hmatch0 ⟨e, heM, heq⟩⟩⟩
+  exact hStep.trans (adaptive_multiblock_mint_and_tp_unforgeable S alg extAlg L Q
+    admissibleChain admissible3P hSignFromSk (liftRawAdaptiveChainAndTpAdv L decodeLimits adv))
+
+/-- Advantage in the raw-byte `Q`-query adaptive `(L + 1)`-block chain-minting experiment
+    (no `.publicKey` scopes). -/
+noncomputable def rawBytesAdaptiveMultiblockNoTpAuthAdvantage (S : DeterministicSuite unifSpec)
+    (alg extAlg : Algorithm) (L Q : ℕ) (auth0 : Authorizer)
+    (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (admissibleChain : (Fin (L + 1) → ByteArray) → Bool)
+    (admissible3P : ByteArray × Signature → Bool)
+    (adv : RawBytesAdaptiveChainAndTpAdversary L) : ℝ≥0∞ :=
+  ProbCompRuntime.probComp.evalDist (do
+    let t ← adaptiveChainMintAndTpTranscriptGen S alg extAlg L Q admissibleChain admissible3P
+      (fun r e => simulateQ (liftRawMintImpl (Fin (L + 1) → ByteArray)) (adv.main r e))
+    pure (rawBytesAuthEscalationWin S alg auth0 allowSealed decodeLimits
+      (t.1 ⟨0, by omega⟩).1 t.2.2.2.2.2)) {true}
+
+/-- **Theorem 3b — Pure No-3P Adaptive Multi-Block Chain End-to-End Unforgeability (`(1 + Q * L)×`)**:
+    When every admitted `(L + 1)`-block chain yields an `AuthorizerNoPublicKeyScopes` authorizer
+    (arbitrary `trusting authority` and `trusting previous` scopes across `0 .. L`), NO adversary
+    can produce raw wire bytes passing `Biscuit.parseToken → Authorizer.addToken → Authorizer.authorize
+    = .allow idx` (unconditionally, with no `noQueriedSuffixExt` restriction and no `+ Adv(ext)` term),
+    except with advantage bounded by `(1 + Q * L) * Adv_EUF-CMA(adaptiveChainReduction)`. -/
+theorem biscuit_adaptive_multiblock_no_tp_end_to_end_unforgeable
+    (S : DeterministicSuite unifSpec) (alg extAlg : Algorithm) (L Q : ℕ)
+    (auth0 : Authorizer) (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (admissibleChain : (Fin (L + 1) → ByteArray) → Bool)
+    (admissible3P : ByteArray × Signature → Bool)
+    (hadmChain : ∀ datas : Fin (L + 1) → ByteArray, admissibleChain datas = true →
+      ∃ (prefixBlks : List Protobuf.Block) (authHonest : Authorizer)
+        (_ : prefixBlks.length = L + 1),
+        (∀ k : Fin (L + 1), decodeBlock (datas k) decodeLimits = .ok (prefixBlks[k.val]'(by omega))) ∧
+        (∀ k : Fin (L + 1), 1 ≤ k.val →
+          NoSublist (tagPrefixList "ALGORITHM") (datas k).data.toList) ∧
+        loadPrefixBlocks auth0 prefixBlks = .ok authHonest ∧
+        AuthorizerResolved authHonest ∧
+        AuthorizerNoPublicKeyScopes authHonest ∧
+        FfiSymsOk authHonest.symbols auth0.ffi ∧
+        ∀ idx, authHonest.authorize ≠ .allow idx)
+    (hcap : StepCapOk auth0.limits.maxSteps 0)
+    (hSignFromSk : ∀ pk sk, S.publicOfSk alg sk = some pk →
+      ∀ msg σ, σ ∈ support ((S.algOf alg).sign pk sk msg) → S.verifyFn alg pk msg σ = true)
+    (adv : RawBytesAdaptiveChainAndTpAdversary L) :
+    rawBytesAdaptiveMultiblockNoTpAuthAdvantage S alg extAlg L Q auth0 allowSealed decodeLimits
+        admissibleChain admissible3P adv ≤
+      (1 + Q * L : ℝ≥0∞) *
+        SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+          (adaptiveChainReduction S alg extAlg L Q admissibleChain admissible3P
+            (liftRawAdaptiveChainAndTpAdv L decodeLimits adv)) := by
+  let runRaw := fun r e => simulateQ (liftRawMintImpl (Fin (L + 1) → ByteArray)) (adv.main r e)
+  let winTok : (Fin (1 + Q * L) → ByteArray × ByteArray) →
+      (Fin Q → ByteArray × ByteArray) → ByteArray →
+      List (MintedChainEntry L Q) → List (ByteArray × Signature) → RawToken → Bool :=
+    fun u tl _ m _ tk => decide (adaptiveChainForgeEvent S alg u tl m tk)
+  have hStep :
+      rawBytesAdaptiveMultiblockNoTpAuthAdvantage S alg extAlg L Q auth0 allowSealed decodeLimits
+          admissibleChain admissible3P adv ≤
+        ProbCompRuntime.probComp.evalDist (do
+          let t ← adaptiveChainMintAndTpTranscript S alg extAlg L Q admissibleChain admissible3P
+            (liftRawAdaptiveChainAndTpAdv L decodeLimits adv)
+          pure (winTok t.1 t.2.1 t.2.2.1 t.2.2.2.1 t.2.2.2.2.1 t.2.2.2.2.2)) {true} := by
+    rw [rawBytesAdaptiveMultiblockNoTpAuthAdvantage,
+      show liftRawAdaptiveChainAndTpAdv L decodeLimits adv =
+        ⟨fun r e => (fun bs => decodeRawTokenOrDummy bs decodeLimits) <$> runRaw r e⟩ from rfl,
+      adaptiveChainMintAndTpTranscript_map_gen]
+    simp only [map_eq_bind_pure_comp, Function.comp_def, bind_assoc, pure_bind,
+      ProbCompRuntime.probComp_evalDist]
+    refine evalDist_bind_pure_bool_le _ _ _ ?_
+    rintro ⟨unexp, tail, extPk, minted, tpQueried, bytes'⟩ hsupp hwin
+    rw [rawBytesAuthEscalationWin, decide_eq_true_eq] at hwin
+    obtain ⟨tok', auth', idx, hparse, hadd, hallow⟩ := hwin
+    let rootPk : PublicKey := ⟨alg, (unexp ⟨0, by omega⟩).1⟩
+    have hrawEq := decodeRawTokenOrDummy_eq_of_parseToken S rootPk bytes' tok' allowSealed decodeLimits hparse
+    rw [hrawEq]; dsimp only [winTok]; rw [decide_eq_true_eq]
+    obtain ⟨hUnexp, hTail, hChainAdm, hChainWit, _⟩ :=
+      adaptiveChainMintAndTpTranscriptGen_support_inv
+        S alg extAlg L Q admissibleChain admissible3P runRaw hsupp
+    obtain ⟨_, hvalid, _⟩ := parseToken_verify_sound S rootPk bytes' tok' allowSealed decodeLimits hparse
+    have hverTrue : verifyChain S.toSignatureSuite rootPk tok'.raw true = .ok () :=
+      verifyChain_allowSealed_true S rootPk tok'.raw allowSealed
+        ((verifyChain_ok_iff S rootPk tok'.raw allowSealed).mpr hvalid)
+    obtain ⟨_, hdecTok⟩ := parseToken_blocks_decode S rootPk bytes' tok' allowSealed decodeLimits hparse
+    obtain ⟨msg0, hmsg0, _⟩ := hvalid.2.1 0 (Nat.zero_le _)
+    by_cases hmatch0 : ∃ e ∈ minted, msg0 = (e.pairs ⟨0, by omega⟩).1
+    · obtain ⟨e, heM, heMsg0⟩ := hmatch0
+      by_cases hatt : ∃ k : Fin L,
+          chainForgeAt S alg L (chainKeysOf unexp tail e.qIdx) e.pairs tok'.raw k.succ = true
+      · exact ⟨hverTrue, .inr ⟨e, heM, hatt⟩⟩
+      · have hnoForge : ∀ k : Fin (L + 1),
+            chainForgeAt S alg L (chainKeysOf unexp tail e.qIdx) e.pairs tok'.raw k = false := by
+          intro k
+          refine Fin.cases ?_ ?_ k
+          · cases hk0 : chainForgeAt S alg L (chainKeysOf unexp tail e.qIdx) e.pairs tok'.raw 0 with
+            | false => rfl
+            | true =>
+                rw [chainForgeAt, decide_eq_true_eq] at hk0
+                rcases hk0.2 with ⟨_, _, m', hm', hne⟩ | ⟨heqSz, _⟩
+                · simp only [Fin.val_zero] at hm'; rw [hmsg0] at hm'; cases hm'; exact absurd heMsg0 hne
+                · simp at heqSz
+          · intro k'
+            cases hk' : chainForgeAt S alg L (chainKeysOf unexp tail e.qIdx) e.pairs tok'.raw k'.succ with
+            | false => rfl
+            | true => exact absurd ⟨k', hk'⟩ hatt
+        obtain ⟨prefixBlks, authHonest, hLen, hdecPref, hnoAlg, hloadHonest, hres, hnoPk, hffi, hdeny⟩ :=
+          hadmChain e.datas (hChainAdm e heM)
+        obtain ⟨honTok, hbc⟩ := hChainWit e heM
+        have hKeys := chainKeysOf_mem_sampleKeyVec (S.algOf alg).keygen hUnexp hTail e.qIdx
+        have hKeys0 : (chainKeysOf unexp tail e.qIdx ⟨0, by omega⟩).1 = (unexp ⟨0, by omega⟩).1 := by
+          simp [chainKeysOf]
+        have hver' : verifyChain S.toSignatureSuite
+            ⟨alg, (chainKeysOf unexp tail e.qIdx ⟨0, by omega⟩).1⟩ tok'.raw true = .ok () := by
+          rwa [hKeys0]
+        have hproto : ∀ i ≤ tok'.raw.blocks.size,
+            (blockAt tok'.raw i).block.size = 0 ∨ (blockAt tok'.raw i).block.get! 0 ≠ 0 :=
+          fun i hi => decodeBlock_first_byte_ne_zero _ _ _ (hdecTok i hi)
+        have hnoZeroExt : ∀ k : Fin (L + 1), 1 ≤ k.val → k.val ≤ tok'.raw.blocks.size →
+            ∀ rest, (blockAt tok'.raw k.val).block.data.toList ≠ (e.datas k).data.toList ++ 0 :: rest :=
+          fun k _ hkle rest => decodeBlock_not_append_zero (e.datas k) (blockAt tok'.raw k.val).block
+            decodeLimits decodeLimits _ _ (hdecPref k) (hdecTok k.val hkle) rest
+        obtain ⟨hlen, hpref⟩ := chain_no_forge_extracts_prefix S alg L e.datas
+          (chainKeysOf unexp tail e.qIdx) e.pairs honTok hKeys hbc hSignFromSk tok'.raw
+          hver' hproto hnoAlg hnoZeroExt hnoForge
+        exact absurd
+          (parseToken_same_prefix_implies_honest_allow S rootPk L e.datas prefixBlks auth0
+            authHonest allowSealed decodeLimits bytes' tok' auth' idx hLen hdecPref hloadHonest
+            hcap hres hnoPk hffi hparse hlen (fun k => ⟨(hpref k).1, (hpref k).2.2⟩) hadd hallow)
+          (hdeny idx)
+    · exact ⟨hverTrue, .inl ⟨msg0, hmsg0, fun e heM heq => hmatch0 ⟨e, heM, heq⟩⟩⟩
+  exact hStep.trans (adaptive_multiblock_mint_bound S alg extAlg L Q admissibleChain admissible3P
+    hSignFromSk (liftRawAdaptiveChainAndTpAdv L decodeLimits adv) winTok
+    (fun _ _ _ _ _ _ _ hw => of_decide_eq_true hw))
+
+end AdaptiveUnifiedEndToEnd
 
 end BiscuitProofs
