@@ -36,7 +36,7 @@ Blocks in a single token may mix algorithms (`Algorithm.ed25519 = 0`, `secp256r1
 All token operations take a `SignatureSuite m` (`keygen`, `publicFromSk`, `sign`, `verify`, `sha256`).
 For ECDSA, `verify` must accept both low-`s` and high-`s` signatures per `SPECIFICATIONS.md`.
 
-In `BiscuitProofs/Crypto/ChainSecurity.lean`, each algorithm instance maps to `VCVio`'s `SignatureAlg` to state EUF-CMA (`unforgeableAdvantage`), SUF-CMA (`strongUnforgeableAdvantage`), and `SameMessageBinding` (capturing ECDSA malleability vs. Ed25519).
+In `BiscuitProofs/Crypto/ChainSecurity.lean`, each algorithm instance maps to `VCVio`'s `SignatureAlg` to state EUF-CMA (`unforgeableAdvantage`), SUF-CMA (`strongUnforgeableAdvantage`), and `SameMessageBinding` (capturing ECDSA malleability vs. Ed25519). `DeterministicSuite` (`BiscuitProofs/Crypto/VerifySpec.lean`) models `publicOfSk` as a partial function (`Algorithm → ByteArray → Option ByteArray`) with `keygen_pk` and `public_pk_len` key-length invariants.
 
 ### Signed Payloads (`Biscuit/Crypto/Payload.lean`)
 - **v1 block (authority, `i = 0`):**
@@ -52,20 +52,22 @@ In `BiscuitProofs/Crypto/ChainSecurity.lean`, each algorithm instance maps to `V
 
 ## Format & Symbol Tables (`Biscuit/Format/`)
 
-- **`Protobuf/{Wire,Token,Datalog,Block}.lean`**: Proto2 binary encoder/decoder for all messages in `spec/schema.proto`. `SignedBlock.block` is kept as raw `ByteArray` so signatures are verified over the exact wire bytes before Datalog decoding.
+- **`Protobuf/{Wire,Token,Datalog,Block}.lean`**: Proto2 binary encoder/decoder for all messages in `spec/schema.proto`. `SignedBlock.block` is kept as raw `ByteArray` so signatures are verified over the exact wire bytes before Datalog decoding. `Origin` encoding provides `Origin.fitsUInt32`, `encodeOriginChecked`, and overflow-safe `encodeOrigin` (emitting an out-of-range varint when `id ≥ UInt32.size` so `decodeOrigin` rejects it with `DecodeError.invalidOrigin` instead of truncating to `.block 0`).
 - **`SymbolTable.lean`**: Spec default symbols occupy indices `0..1023`; block-defined symbols start at `1024`. Third-party blocks use isolated local symbol tables.
 
 ## Datalog v3.3 & Authorizer (`Biscuit/Datalog/`, `Biscuit/Authorizer.lean`)
 
 - **`Ast.lean`**: `Term` (`variable`, `integer`, `string`, `date`, `bytes`, `bool`, `set`, `null`, `array`, `map`), `Predicate`, `Fact`, `Rule`, `Check` (`one`/`all`/`reject`), `Policy` (`allow`/`deny`), `Scope` (`authority`/`previous`/`publicKey`), `Origin`, `RunLimits`.
 - **`Expr.lean`**: Stack evaluator for all 5 unary ops, 30 binary ops (checked `Int64` arithmetic, heterogeneous equality, lazy boolean ops, `all`/`any`/`get`/`tryOr`, `regex` via `pandaman64/lean-regex`), and `OpClosure`.
-- **`World.lean`**: Origin-tagged fixed-point rule closure bounded by `RunLimits` (`maxFacts`, `maxIterations`, `maxSteps`; `maxTimeMs` is preserved on the wire for `AuthorizerSnapshot` compatibility, while the pure evaluator enforces deterministic fact/iteration/step budgets). Derived facts carry `Origin(head) = ⋃ Origin(premises) ∪ {rule_block}`.
+- **`World.lean`**: Origin-tagged fixed-point rule closure bounded by `RunLimits` (`maxFacts`, `maxIterations`, `maxSteps`, `maxTimeMs`). Derived facts carry `Origin(head) = ⋃ Origin(premises) ∪ {rule_block}`. The pure `World` evaluator enforces deterministic fact/iteration/step budgets for proofs; the `World.*IO` entry points (`runRulesIO`, `evalCheckIO`, `evalChecksIO`, `evalPoliciesIO`, `queryIO`) additionally enforce wall-clock `RunLimits.maxTimeMs` via `IO.monoNanosNow` (`RunError.timeout`).
 - **`Authorizer.lean`**: Pipeline:
   1. Verify signature chain (including rejecting external signatures on block 0), external signatures, and tail `Proof` (`nextSecret` or `finalSignature`).
   2. Decode blocks, validate block versions against used v3–v6 features, and validate symbol tables & ASTs.
   3. Run origin-scoped fixed-point closure.
   4. Evaluate all checks (`one`, `all`, `reject`) under their resolved scopes.
   5. Evaluate sequential `allow`/`deny` policies (default deny).
+
+  Token builders (`createToken`, `attenuateToken`, `createThirdPartyBlock`) take `version : Option UInt32 := none`, defaulting to `minVersionForBlock` (minimal v3–v6 version for the block's features), and guard block counts with `< UInt32.size`. `Authorizer.{run,evaluate,authorize,query,queryCode}IO` and `Biscuit.authorize{WithState,}IO` execute via `World.*IO` to enforce `maxTimeMs` and populate `Authorizer.executionTime`. `Authorizer.fromSnapshot` checks `w.blocks.size < UInt32.size`, validates `GeneratedFacts.origins` (non-empty and each `.block k < w.blocks.size`), and sets `worldConverged` for rule-free snapshots containing all base facts within `maxFacts`.
 
 ## Verification Targets (`BiscuitProofs/`)
 
@@ -74,9 +76,9 @@ In `BiscuitProofs/Crypto/ChainSecurity.lean`, each algorithm instance maps to `V
    - Attenuation non-stripping (removing or replacing block $i \ge 1$ reduces to EUF-CMA under $pk_{i-1}$).
    - Third-party non-transplantability (replaying an `ExternalSignature` onto another lineage reduces to EUF-CMA via `\0PREVSIG\0`).
    - Seal immutability (extending a sealed token reduces to EUF-CMA under $pk_n$).
-   - v0/v1/external/seal payload domain separation and one-sided `blockPayloadV1` block-data injectivity.
+   - v0/v1/external/seal payload domain separation and unconditional block-0 `blockPayloadV1` injectivity (`blockPayloadV1_auth_injective`, eliminating `hnoAlg`).
 2. **`Format/` (`WirePrimitives`, `MessageRoundtrip`, `SymbolTableSoundness`, `CodecSoundness`)**:
-   - Proto2 scalar/tag/bytes round-trip, token/wire wrapper message round-trip (`PublicKey`, `ExternalSignature`, `Proof`, `SignedBlock`, `RawToken`, `Scope`, `MapKey`, `OpUnary`, `OpBinary`, `ThirdPartyBlockContents`), `decodeBlock` self-delimitation (`decodeBlock_first_byte_ne_zero`, `decodeBlock_not_append_zero`), and third-party symbol-table isolation.
+   - Proto2 scalar/tag/bytes round-trip, token/wire wrapper message round-trip (`PublicKey`, `ExternalSignature`, `Proof`, `SignedBlock`, `RawToken`, `Scope`, `MapKey`, `OpUnary`, `OpBinary`, `ThirdPartyBlockContents`), `Origin` round-trip and overflow-rejection soundness in `MessageRoundtrip` (`origin_roundtrip`, `decodeOrigin_encodeOrigin_overflow`, `decodeOrigin_encodeOrigin_eq`), `decodeBlock` self-delimitation (`decodeBlock_first_byte_ne_zero`, `decodeBlock_not_append_zero`), and third-party symbol-table isolation.
 3. **`Datalog/` (`Common`, `ExprSoundness`, `WorldIsolation`, `Monotonicity`, `SymbolInvariance`)**:
    - Expression determinism/termination/step-monotonicity, fixed-point provenance soundness, fact non-escalation (block $k \ge 1$ cannot derive facts with `Origin ⊆ {0, Authorizer}`), multi-block attenuation monotonicity, and `SymbolTable` append-only invariance (`authorizesScoped_symbolTable_eq`).
 4. **`EndToEnd.lean`**:

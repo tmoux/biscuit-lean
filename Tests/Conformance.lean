@@ -260,6 +260,7 @@ private def verifyExpectedResult (st : SymbolTable) (expected : Json) (decision 
               | "too_many_steps", .datalog .tooManySteps => pure ()
               | "too_many_facts", .datalog .tooManyFacts => pure ()
               | "too_many_iterations", .datalog .tooManyIterations => pure ()
+              | "timeout", .datalog .timeout => pure ()
               | _, _ =>
                   throw s!"execution error mismatch: expected execution.{execType}, got {formatAuthErrorBrief st actualErr}"
           | other =>
