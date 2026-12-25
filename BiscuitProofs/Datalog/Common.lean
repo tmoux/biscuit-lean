@@ -131,6 +131,142 @@ theorem resolveTrustedOrigins_authority_block_explicit
     (blockScopes : Array Scope) (pkTable : Array PublicKey) (extKeys : Array (Option PublicKey)) :
     resolveTrustedOrigins (.block 0) #[.authority] blockScopes pkTable extKeys = authorityTrustedOrigins := rfl
 
+/-! ### 1b. `(L + 1)`-Block Prefix Origins & Slices -/
+
+/-- Boolean check that an origin belongs to the `(L + 1)`-block prefix `{.authorizer, .block 0, ..., .block L}`. -/
+def isPrefixOriginBool (L : Nat) : Origin → Bool
+  | .authorizer => true
+  | .block i    => decide (i ≤ L)
+
+/-- Proposition that an origin belongs to the `(L + 1)`-block prefix `{.authorizer, .block 0, ..., .block L}`. -/
+def IsPrefixOrigin (L : Nat) (o : Origin) : Prop :=
+  o = .authorizer ∨ ∃ i ≤ L, o = .block i
+
+/-- Every origin in `t` lies in the `(L + 1)`-block prefix. -/
+def IsPrefixTrusted (L : Nat) (t : TrustedOrigins) : Prop :=
+  ∀ o ∈ t.origins.toList, IsPrefixOrigin L o
+
+/-- A rule/query is prefix-scoped at level `L` if its resolved trusted origins all lie in `{.authorizer, .block 0, ..., .block L}`. -/
+def IsPrefixScoped (L : Nat) (origin : Origin) (ruleScopes blockScopes : Array Scope)
+    (pkTable : Array PublicKey) (extKeys : Array (Option PublicKey)) : Prop :=
+  IsPrefixTrusted L (resolveTrustedOrigins origin ruleScopes blockScopes pkTable extKeys)
+
+/-- Filtered view of `facts` whose origins all lie in the `(L + 1)`-block prefix. -/
+def prefixSlice (L : Nat) (facts : Array TaggedFact) : List TaggedFact :=
+  facts.toList.filter fun tf => tf.origins.all (isPrefixOriginBool L)
+
+theorem isPrefixOriginBool_eq_true_iff (L : Nat) (o : Origin) :
+    isPrefixOriginBool L o = true ↔ IsPrefixOrigin L o := by
+  cases o with
+  | authorizer => simp [isPrefixOriginBool, IsPrefixOrigin]
+  | block i => simp [isPrefixOriginBool, IsPrefixOrigin]
+
+theorem all_isPrefixOriginBool_iff (L : Nat) (os : Array Origin) :
+    os.all (isPrefixOriginBool L) = true ↔ ∀ o ∈ os.toList, IsPrefixOrigin L o := by
+  rw [Array.all_eq_true]
+  constructor
+  · intro h o ho
+    obtain ⟨i, hi, heq⟩ := Array.mem_iff_getElem.mp (Array.mem_toList_iff.mp ho)
+    rw [← heq]
+    exact (isPrefixOriginBool_eq_true_iff L os[i]).mp (h i hi)
+  · intro h i hi
+    exact (isPrefixOriginBool_eq_true_iff L os[i]).mpr
+      (h os[i] (Array.mem_toList_iff.mpr (Array.getElem_mem hi)))
+
+theorem isPrefixOrigin_zero_iff (o : Origin) :
+    IsPrefixOrigin 0 o ↔ o = .authorizer ∨ o = .block 0 := by
+  cases o with
+  | authorizer => simp [IsPrefixOrigin]
+  | block i => simp [IsPrefixOrigin]
+
+theorem isPrefixTrusted_authority : IsPrefixTrusted 0 authorityTrustedOrigins := by
+  intro o ho
+  simp [authorityTrustedOrigins] at ho
+  exact (isPrefixOrigin_zero_iff o).mpr ho
+
+theorem trusts_imp_all_isPrefixOriginBool {L : Nat} {t : TrustedOrigins}
+    (ht : IsPrefixTrusted L t) {os : Array Origin} (h : t.trusts os = true) :
+    os.all (isPrefixOriginBool L) = true :=
+  (all_isPrefixOriginBool_iff L os).mpr fun o ho => ht o ((trusts_iff t os).mp h o ho)
+
+theorem trustedSlice_eq_of_prefixSlice_eq {L : Nat} {t : TrustedOrigins}
+    (ht : IsPrefixTrusted L t) {facts1 facts2 : Array TaggedFact}
+    (hslice : prefixSlice L facts1 = prefixSlice L facts2) :
+    trustedSlice t facts1 = trustedSlice t facts2 := by
+  have hfilt (l : List TaggedFact) :
+      l.filter (fun tf => t.trusts tf.origins) =
+      (l.filter fun tf => tf.origins.all (isPrefixOriginBool L)).filter
+        (fun tf => t.trusts tf.origins) := by
+    rw [List.filter_filter]
+    apply List.filter_congr
+    intro tf _
+    cases htr : t.trusts tf.origins with
+    | false => simp
+    | true => simp [trusts_imp_all_isPrefixOriginBool ht htr]
+  unfold trustedSlice prefixSlice at *
+  rw [hfilt facts1.toList, hfilt facts2.toList, hslice]
+
+theorem contains_eq_of_prefixSlice_eq {L : Nat} {facts1 facts2 : Array TaggedFact}
+    (hslice : prefixSlice L facts1 = prefixSlice L facts2)
+    {tf : TaggedFact} (hall : tf.origins.all (isPrefixOriginBool L) = true) :
+    facts1.contains tf = facts2.contains tf := by
+  have hcont (fs : Array TaggedFact) :
+      fs.contains tf = (prefixSlice L fs).any (tf == ·) := by
+    have h1 : fs.contains tf = fs.toList.any (tf == ·) := by simp [Array.contains, Array.any_toList]
+    rw [h1]; unfold prefixSlice
+    induction fs.toList with
+    | nil => rfl
+    | cons y ys ih =>
+        simp only [List.any_cons, List.filter_cons]
+        cases hyt : y.origins.all (isPrefixOriginBool L) with
+        | true => simp [ih]
+        | false =>
+            have hneq : (tf == y) = false := by
+              cases heq : (tf == y) with
+              | false => rfl
+              | true =>
+                  have hsplit : (tf.origins == y.origins && tf.fact == y.fact) = true := heq
+                  have ho : tf.origins = y.origins := eq_of_beq ((Bool.and_eq_true _ _).mp hsplit).1
+                  rw [← ho, hall] at hyt; cases hyt
+            simp [hneq, ih]
+  rw [hcont facts1, hcont facts2, hslice]
+
+theorem prefix_not_all_of_block_gt (L : Nat) (os : Array Origin) (k : Nat) (hk : k ≥ L + 1)
+    (hmem : Origin.block k ∈ os.toList) :
+    os.all (isPrefixOriginBool L) = false := by
+  cases h : os.all (isPrefixOriginBool L) with
+  | false => rfl
+  | true =>
+      rcases (all_isPrefixOriginBool_iff L os).mp h (.block k) hmem with hauth | ⟨i, hi, heq⟩
+      · cases hauth
+      · cases heq; omega
+
+theorem prefix_not_trusts_of_block_gt {L : Nat} {t : TrustedOrigins}
+    (ht : IsPrefixTrusted L t) (os : Array Origin) (k : Nat) (hk : k ≥ L + 1)
+    (hmem : Origin.block k ∈ os.toList) :
+    t.trusts os = false := by
+  cases h : t.trusts os with
+  | false => rfl
+  | true =>
+      have hall := trusts_imp_all_isPrefixOriginBool ht h
+      rw [prefix_not_all_of_block_gt L os k hk hmem] at hall
+      cases hall
+
+theorem prefixSlice_zero_eq_authority (facts : Array TaggedFact) :
+    prefixSlice 0 facts = trustedSlice authorityTrustedOrigins facts := by
+  unfold prefixSlice trustedSlice
+  apply List.filter_congr
+  intro tf _
+  rw [Bool.eq_iff_iff, all_isPrefixOriginBool_iff, trusts_iff]
+  constructor
+  · intro h o ho
+    rcases (isPrefixOrigin_zero_iff o).mp (h o ho) with rfl | rfl <;> simp [authorityTrustedOrigins]
+  · intro h o ho
+    have hmem := h o ho
+    simp [authorityTrustedOrigins] at hmem
+    exact (isPrefixOrigin_zero_iff o).mpr hmem
+
+
 /-- `computeCandidates` depends on `facts` ONLY through `trustedSlice trusted facts`. -/
 theorem computeCandidates_eq_of_trustedSlice_eq (facts1 facts2 : Array TaggedFact)
     (body : Array Predicate) (trusted : TrustedOrigins)

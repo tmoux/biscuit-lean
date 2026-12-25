@@ -69,11 +69,11 @@ private theorem foldlM_runSingleRule_monotone (w : World)
     rr (fun ⟨sr, tr⟩ _ a t a' t' ht => runSingleRule_monotone w sr tr st limits ffi a t ht a' t')
     pending out s s' hcap hrun
 
-private theorem foldlM_runSingleRule_authority_shift (w1 w2 : World)
+private theorem foldlM_runSingleRule_prefix_shift (L : Nat) (w1 w2 : World)
     (rrT : List (ScopedRule × TrustedOrigins))
     (st : SymbolTable) (limits : RunLimits) (ffi : FfiTable)
-    (hrrT : ∀ p ∈ rrT, (p.1.origin = .authorizer ∨ p.1.origin = .block 0) ∧ p.2 = authorityTrustedOrigins)
-    (hslice : trustedSlice authorityTrustedOrigins w1.facts = trustedSlice authorityTrustedOrigins w2.facts)
+    (hrrT : ∀ p ∈ rrT, IsPrefixOrigin L p.1.origin ∧ IsPrefixTrusted L p.2)
+    (hslice : prefixSlice L w1.facts = prefixSlice L w2.facts)
     (hsize : w1.facts.size ≤ w2.facts.size)
     (pending : Array TaggedFact) (s1 s2 : UInt64) (hrel : StepRel limits.maxSteps s1 s2)
     (out : Array TaggedFact) (s2' : UInt64)
@@ -87,14 +87,14 @@ private theorem foldlM_runSingleRule_authority_shift (w1 w2 : World)
     (fun acc (sr, trusted) => World.runSingleRule w2 sr trusted st limits ffi acc)
     limits.maxSteps rrT
     (fun ⟨sr, tr⟩ hp a t1 t2 a' t2' hrt h => by
-      rcases hrrT (sr, tr) hp with ⟨hsrorig, rfl⟩
-      exact runSingleRule_authority_shift w1 w2 sr st limits ffi a hsrorig hslice hsize t1 t2 hrt a' t2' h)
+      rcases hrrT (sr, tr) hp with ⟨hsrorig, htr⟩
+      exact runSingleRule_prefix_shift L w1 w2 sr tr st limits ffi a hsrorig htr hslice hsize t1 t2 hrt a' t2' h)
     pending out s1 s2 s2' hrel h2
 
-private theorem foldlM_runSingleRule_step_irrel (w : World)
+private theorem foldlM_runSingleRule_prefix_step_irrel (L : Nat) (w : World)
     (rrT : List (ScopedRule × TrustedOrigins))
     (st : SymbolTable) (limits : RunLimits) (ffi : FfiTable)
-    (hrrT : ∀ p ∈ rrT, (p.1.origin = .authorizer ∨ p.1.origin = .block 0) ∧ p.2 = authorityTrustedOrigins)
+    (hrrT : ∀ p ∈ rrT, IsPrefixOrigin L p.1.origin ∧ IsPrefixTrusted L p.2)
     (s1 s2 s1' s2' : UInt64) (out1 out2 : Array TaggedFact)
     (hc1 : StepCapOk limits.maxSteps s1) (hc2 : StepCapOk limits.maxSteps s2)
     (h1 : (rrT.foldlM (init := #[]) fun acc (sr, t) =>
@@ -104,26 +104,26 @@ private theorem foldlM_runSingleRule_step_irrel (w : World)
     out1 = out2 := by
   rcases StepCapOk.total hc1 hc2 with hrel | hrel
   · obtain ⟨_, h1', _⟩ :=
-      foldlM_runSingleRule_authority_shift w w rrT st limits ffi hrrT rfl (Nat.le_refl _) #[] s1 s2 hrel out2 s2' h2
+      foldlM_runSingleRule_prefix_shift L w w rrT st limits ffi hrrT rfl (Nat.le_refl _) #[] s1 s2 hrel out2 s2' h2
     rw [h1] at h1'; exact (Except.ok.inj (Prod.mk.inj h1').1)
   · obtain ⟨_, h2', _⟩ :=
-      foldlM_runSingleRule_authority_shift w w rrT st limits ffi hrrT rfl (Nat.le_refl _) #[] s2 s1 hrel out1 s1' h1
+      foldlM_runSingleRule_prefix_shift L w w rrT st limits ffi hrrT rfl (Nat.le_refl _) #[] s2 s1 hrel out1 s1' h1
     rw [h2] at h2'; exact (Except.ok.inj (Prod.mk.inj h2').1).symm
 
-private theorem foldlM_runSingleRule_attenuation_props (w : World)
+private theorem foldlM_runSingleRule_prefix_attenuation_props (L : Nat) (w : World)
     (rrB : List (ScopedRule × TrustedOrigins))
     (st : SymbolTable) (limits : RunLimits) (ffi : FfiTable)
-    (hrrB : ∀ p ∈ rrB, ∃ k ≥ 1, p.1.origin = .block k)
+    (hrrB : ∀ p ∈ rrB, ∃ k ≥ L + 1, p.1.origin = .block k)
     (pending : Array TaggedFact) (s : UInt64) (hcap : StepCapOk limits.maxSteps s)
     (out : Array TaggedFact) (s' : UInt64)
     (h : (rrB.foldlM (init := pending) fun acc (sr, trusted) =>
         World.runSingleRule w sr trusted st limits ffi acc).run.run s = (.ok out, s')) :
-    trustedSlice authorityTrustedOrigins out = trustedSlice authorityTrustedOrigins pending ∧
+    prefixSlice L out = prefixSlice L pending ∧
     pending.size ≤ out.size ∧
     StepRel limits.maxSteps s s' :=
   list_foldlM_esM_unary (fun acc (sr, trusted) => World.runSingleRule w sr trusted st limits ffi acc)
     (fun a b t1 t2 =>
-      trustedSlice authorityTrustedOrigins b = trustedSlice authorityTrustedOrigins a ∧
+      prefixSlice L b = prefixSlice L a ∧
       a.size ≤ b.size ∧ StepRel limits.maxSteps t1 t2)
     (StepCapOk limits.maxSteps)
     (fun _ _ hc => ⟨rfl, Nat.le_refl _, hc⟩)
@@ -133,13 +133,13 @@ private theorem foldlM_runSingleRule_attenuation_props (w : World)
     (fun ⟨sr, tr⟩ hp a t a' t' ht h1 => by
       obtain ⟨k, hk, hsrk⟩ := hrrB (sr, tr) hp
       obtain ⟨extra, rfl, hextra⟩ := runSingleRule_append_provenance w sr tr st limits ffi a t a' t' h1
-      have hslice : trustedSlice authorityTrustedOrigins (a ++ extra) = trustedSlice authorityTrustedOrigins a := by
-        unfold trustedSlice
+      have hslice : prefixSlice L (a ++ extra) = prefixSlice L a := by
+        unfold prefixSlice
         rw [Array.toList_append, List.filter_append]
-        have hnil : extra.toList.filter (fun tf => authorityTrustedOrigins.trusts tf.origins) = [] := by
+        have hnil : extra.toList.filter (fun tf => tf.origins.all (isPrefixOriginBool L)) = [] := by
           rw [List.filter_eq_nil_iff]
           intro tf htf
-          have hnot := authority_not_trusts_block_ge_one tf.origins k hk (hsrk ▸ (hextra tf htf).1)
+          have hnot := prefix_not_all_of_block_gt L tf.origins k hk (hsrk ▸ (hextra tf htf).1)
           simp [hnot]
         rw [hnil, List.append_nil]
       exact ⟨hslice, by simp, runSingleRule_monotone w sr tr st limits ffi a t ht (a ++ extra) t' h1⟩)
@@ -222,6 +222,39 @@ theorem world_runRules_origin_provenance
 
 /-! ### Section 2: Fact Non-Escalation -/
 
+/-- **Fact Non-Escalation for `(L + 1)`-Block Prefix**:
+    No rule in any attenuation block `k ≥ L + 1` (regardless of its `trusting` annotations)
+    can ever derive a fact whose origins all lie in `{.authorizer, .block 0, ..., .block L}`. -/
+theorem fact_non_escalation_prefix (L : Nat)
+    (w : World) (rules : Array ScopedRule) (st : SymbolTable)
+    (extKeys : Array (Option PublicKey)) (limits : RunLimits) (ffi : FfiTable) (w' : World)
+    (hatten : ∀ sr ∈ rules.toList, ∃ k ≥ L + 1, sr.origin = .block k)
+    (hrun : w.runRules rules st extKeys limits ffi = .ok w')
+    (tf : TaggedFact) (hmem : tf ∈ w'.facts.toList) (hnew : tf ∉ w.facts.toList) :
+    tf.origins.all (isPrefixOriginBool L) = false := by
+  rcases (world_runRules_origin_provenance w rules st extKeys limits ffi w' hrun).2 tf hmem with
+    hbase | ⟨sr, hsr, horig, _⟩
+  · exact absurd hbase hnew
+  · obtain ⟨k, hk, heq⟩ := hatten sr hsr
+    exact prefix_not_all_of_block_gt L tf.origins k hk (heq ▸ horig)
+
+/-- Corollary of `fact_non_escalation_prefix`: no rule in block `k ≥ L + 1` can derive a fact
+    trusted by any `IsPrefixTrusted L` origin set. -/
+theorem fact_non_escalation_prefix_trusts (L : Nat) (t : TrustedOrigins)
+    (ht : IsPrefixTrusted L t)
+    (w : World) (rules : Array ScopedRule) (st : SymbolTable)
+    (extKeys : Array (Option PublicKey)) (limits : RunLimits) (ffi : FfiTable) (w' : World)
+    (hatten : ∀ sr ∈ rules.toList, ∃ k ≥ L + 1, sr.origin = .block k)
+    (hrun : w.runRules rules st extKeys limits ffi = .ok w')
+    (tf : TaggedFact) (hmem : tf ∈ w'.facts.toList) (hnew : tf ∉ w.facts.toList) :
+    t.trusts tf.origins = false := by
+  cases h : t.trusts tf.origins with
+  | false => rfl
+  | true =>
+      have hall := trusts_imp_all_isPrefixOriginBool ht h
+      rw [fact_non_escalation_prefix L w rules st extKeys limits ffi w' hatten hrun tf hmem hnew] at hall
+      cases hall
+
 /-- **Theorem 3 (Fact Non-Escalation for Attenuation Rules)**:
     No rule in any attenuation block `k ≥ 1` (regardless of its `trusting` annotations)
     can ever derive a fact trusted by `authorityTrustedOrigins = {.authorizer, .block 0}`. -/
@@ -231,26 +264,29 @@ theorem fact_non_escalation
     (hatten : ∀ sr ∈ rules.toList, ∃ k ≥ 1, sr.origin = .block k)
     (hrun : w.runRules rules st extKeys limits ffi = .ok w')
     (tf : TaggedFact) (hmem : tf ∈ w'.facts.toList) (hnew : tf ∉ w.facts.toList) :
-    authorityTrustedOrigins.trusts tf.origins = false := by
-  rcases (world_runRules_origin_provenance w rules st extKeys limits ffi w' hrun).2 tf hmem with
-    hbase | ⟨sr, hsr, horig, _⟩
-  · exact absurd hbase hnew
-  · obtain ⟨k, hk, heq⟩ := hatten sr hsr
-    exact authority_not_trusts_block_ge_one tf.origins k hk (heq ▸ horig)
+    authorityTrustedOrigins.trusts tf.origins = false :=
+  fact_non_escalation_prefix_trusts 0 authorityTrustedOrigins isPrefixTrusted_authority
+    w rules st extKeys limits ffi w' hatten hrun tf hmem hnew
+
+/-- Adding a base fact from an attenuation block `k ≥ L + 1` leaves `prefixSlice L` invariant. -/
+theorem prefixSlice_addFact_attenuation (L : Nat) (w : World) (k : Nat) (hk : k ≥ L + 1) (f : Fact) :
+    prefixSlice L (w.addFact (.block k) f).facts = prefixSlice L w.facts := by
+  unfold World.addFact World.addTaggedFact; dsimp only
+  split
+  · rfl
+  · unfold prefixSlice
+    rw [Array.toList_push, List.filter_append]
+    have hnot : (World.canonicalizeTaggedFact { origins := #[.block k], fact := f }).origins.all
+        (isPrefixOriginBool L) = false :=
+      prefix_not_all_of_block_gt L _ k hk
+        ((mem_canonicalizeOrigins_iff (.block k) #[.block k]).mpr (by simp))
+    simp [hnot]
 
 /-- Adding a base fact from an attenuation block `k ≥ 1` leaves the authority-trusted slice invariant. -/
 theorem trustedSlice_addFact_attenuation (w : World) (k : Nat) (hk : k ≥ 1) (f : Fact) :
     trustedSlice authorityTrustedOrigins (w.addFact (.block k) f).facts =
     trustedSlice authorityTrustedOrigins w.facts := by
-  unfold World.addFact World.addTaggedFact; dsimp only
-  split
-  · rfl
-  · unfold trustedSlice
-    rw [Array.toList_push, List.filter_append]
-    have hnot : authorityTrustedOrigins.trusts (World.canonicalizeTaggedFact { origins := #[.block k], fact := f }).origins = false :=
-      authority_not_trusts_block_ge_one _ k hk
-        ((mem_canonicalizeOrigins_iff (.block k) #[.block k]).mpr (by simp))
-    simp [hnot]
+  simpa [prefixSlice_zero_eq_authority] using prefixSlice_addFact_attenuation 0 w k hk f
 
 /-- Adding any array of base facts preserves `World.steps`. -/
 theorem addFacts_preserves_steps (w : World) (orig : Origin) (fs : Array Fact) :
@@ -266,18 +302,16 @@ theorem addFacts_preserves_steps (w : World) (orig : Origin) (fs : Array Fact) :
         unfold World.addFact World.addTaggedFact; dsimp only; split <;> rfl
       exact (ih _).trans hf
 
-/-- Adding any array of base facts from an attenuation block `k ≥ 1` preserves the authority-trusted slice,
+/-- Adding any array of base facts from an attenuation block `k ≥ L + 1` preserves `prefixSlice L`,
     does not shrink `facts.size`, and preserves `steps` and `iterations`. -/
-theorem trustedSlice_addFacts_attenuation (w : World) (k : Nat) (hk : k ≥ 1) (fs : Array Fact) :
-    trustedSlice authorityTrustedOrigins (w.addFacts (.block k) fs).facts =
-    trustedSlice authorityTrustedOrigins w.facts ∧
+theorem prefixSlice_addFacts_attenuation (L : Nat) (w : World) (k : Nat) (hk : k ≥ L + 1) (fs : Array Fact) :
+    prefixSlice L (w.addFacts (.block k) fs).facts = prefixSlice L w.facts ∧
     w.facts.size ≤ (w.addFacts (.block k) fs).facts.size ∧
     (w.addFacts (.block k) fs).steps = w.steps ∧
     (w.addFacts (.block k) fs).iterations = w.iterations := by
   unfold World.addFacts; rw [← Array.foldl_toList]
   suffices h : ∀ (l : List Fact) (acc : World),
-      trustedSlice authorityTrustedOrigins (l.foldl (fun a f => a.addFact (.block k) f) acc).facts =
-      trustedSlice authorityTrustedOrigins acc.facts ∧
+      prefixSlice L (l.foldl (fun a f => a.addFact (.block k) f) acc).facts = prefixSlice L acc.facts ∧
       acc.facts.size ≤ (l.foldl (fun a f => a.addFact (.block k) f) acc).facts.size ∧
       (l.foldl (fun a f => a.addFact (.block k) f) acc).steps = acc.steps ∧
       (l.foldl (fun a f => a.addFact (.block k) f) acc).iterations = acc.iterations from
@@ -287,7 +321,7 @@ theorem trustedSlice_addFacts_attenuation (w : World) (k : Nat) (hk : k ≥ 1) (
   | nil => intro acc; exact ⟨rfl, Nat.le_refl _, rfl, rfl⟩
   | cons f rest ih =>
       intro acc; simp only [List.foldl_cons]
-      have h1 := trustedSlice_addFact_attenuation acc k hk f
+      have h1 := prefixSlice_addFact_attenuation L acc k hk f
       have hstep : acc.facts.size ≤ (acc.addFact (.block k) f).facts.size ∧
           (acc.addFact (.block k) f).steps = acc.steps ∧
           (acc.addFact (.block k) f).iterations = acc.iterations := by
@@ -295,22 +329,32 @@ theorem trustedSlice_addFacts_attenuation (w : World) (k : Nat) (hk : k ≥ 1) (
       obtain ⟨hslice, hsz, hsteps, hiters⟩ := ih (acc.addFact (.block k) f)
       exact ⟨hslice.trans h1, Nat.le_trans hstep.1 hsz, hsteps.trans hstep.2.1, hiters.trans hstep.2.2⟩
 
+/-- Adding any array of base facts from an attenuation block `k ≥ 1` preserves the authority-trusted slice,
+    does not shrink `facts.size`, and preserves `steps` and `iterations`. -/
+theorem trustedSlice_addFacts_attenuation (w : World) (k : Nat) (hk : k ≥ 1) (fs : Array Fact) :
+    trustedSlice authorityTrustedOrigins (w.addFacts (.block k) fs).facts =
+    trustedSlice authorityTrustedOrigins w.facts ∧
+    w.facts.size ≤ (w.addFacts (.block k) fs).facts.size ∧
+    (w.addFacts (.block k) fs).steps = w.steps ∧
+    (w.addFacts (.block k) fs).iterations = w.iterations := by
+  simpa [prefixSlice_zero_eq_authority] using prefixSlice_addFacts_attenuation 0 w k hk fs
+
 /-! ### Section 3: Scope Isolation for `World.runRules` & Attenuation Monotonicity -/
 
 /-- Once `rrT` produces no new facts on `cur`, any remaining iterations of `rrT ++ rrB`
-    preserve `trustedSlice authorityTrustedOrigins` and never decrease `steps`. -/
-private theorem iterate_tail_preserves_authority_slice
+    preserve `prefixSlice L` and never decrease `steps`. -/
+private theorem iterate_tail_preserves_prefix_slice (L : Nat)
     (st : SymbolTable) (limits : RunLimits) (ffi : FfiTable)
     (rrT rrB : Array (ScopedRule × TrustedOrigins))
-    (hrrT : ∀ p ∈ rrT.toList, (p.1.origin = .authorizer ∨ p.1.origin = .block 0) ∧ p.2 = authorityTrustedOrigins)
-    (hrrB : ∀ p ∈ rrB.toList, ∃ k ≥ 1, p.1.origin = .block k)
+    (hrrT : ∀ p ∈ rrT.toList, IsPrefixOrigin L p.1.origin ∧ IsPrefixTrusted L p.2)
+    (hrrB : ∀ p ∈ rrB.toList, ∃ k ≥ L + 1, p.1.origin = .block k)
     (fuel : Nat) (cur w' : World)
     (hfixed : ∀ s1 s2, StepRel limits.maxSteps s1 s2 →
       ∀ mid s2', (rrT.toList.foldlM (init := #[]) fun acc (sr, t) =>
         World.runSingleRule cur sr t st limits ffi acc).run.run s2 = (.ok mid, s2') → mid = #[])
     (hcap : StepCapOk limits.maxSteps cur.steps)
     (hrun : World.runRules.iterate st limits ffi (rrT ++ rrB) fuel cur = .ok w') :
-    trustedSlice authorityTrustedOrigins w'.facts = trustedSlice authorityTrustedOrigins cur.facts ∧
+    prefixSlice L w'.facts = prefixSlice L cur.facts ∧
     StepRel limits.maxSteps cur.steps w'.steps := by
   induction fuel generalizing cur with
   | zero => simp [World.runRules.iterate] at hrun
@@ -334,12 +378,11 @@ private theorem iterate_tail_preserves_authority_slice
                   cases rB with
                   | error _ => cases hrun
                   | ok newFacts =>
-                      obtain ⟨hslB, _, hmonoB⟩ := foldlM_runSingleRule_attenuation_props cur rrB.toList st limits ffi
+                      obtain ⟨hslB, _, hmonoB⟩ := foldlM_runSingleRule_prefix_attenuation_props L cur rrB.toList st limits ffi
                         hrrB #[] sA (StepRel.capRight hmonoT) newFacts sB hB
                       have hstepAll := StepRel.trans hmonoT hmonoB
-                      have hslNext : trustedSlice authorityTrustedOrigins (cur.facts ++ newFacts) =
-                          trustedSlice authorityTrustedOrigins cur.facts := by
-                        unfold trustedSlice at hslB ⊢
+                      have hslNext : prefixSlice L (cur.facts ++ newFacts) = prefixSlice L cur.facts := by
+                        unfold prefixSlice at hslB ⊢
                         rw [Array.toList_append, List.filter_append, hslB]; simp
                       dsimp only at hrun
                       split at hrun
@@ -349,11 +392,155 @@ private theorem iterate_tail_preserves_authority_slice
                             ∀ mid' s2', (rrT.toList.foldlM (init := #[]) fun acc (sr, t) =>
                               World.runSingleRule next sr t st limits ffi acc).run.run s2 = (.ok mid', s2') → mid' = #[] := by
                           intro s1 s2 hrel12 mid' s2' hnextT
-                          obtain ⟨s1', hcurT, _⟩ := foldlM_runSingleRule_authority_shift cur next rrT.toList st limits ffi
+                          obtain ⟨s1', hcurT, _⟩ := foldlM_runSingleRule_prefix_shift L cur next rrT.toList st limits ffi
                             hrrT hslNext.symm (by simp [next]) #[] s1 s2 hrel12 mid' s2' hnextT
                           exact hfixed s1 s1 (StepRel.capLeft hrel12) mid' s1' hcurT
                         obtain ⟨hslFin, hstepFin⟩ := ih next hfixedNext (StepRel.capRight hstepAll) hrun
                         exact ⟨hslFin.trans hslNext, StepRel.trans hstepAll hstepFin⟩
+
+/-- **Scope Isolation for `World.runRules` over an `(L + 1)`-Block Prefix**:
+    Given a prefix world `wT` with prefix-scoped rules `rulesT`, and an extended world `wTB`
+    with the same `prefixSlice L` (`wT.facts.size ≤ wTB.facts.size`, `StepRel wT.steps wTB.steps`,
+    `wT.iterations = wTB.iterations`) plus any suffix-block rules `rulesB` (`origin = .block k`, `k ≥ L + 1`),
+    whenever `wTB.runRules (rulesT ++ rulesB)` succeeds with `wTB'`, `wT.runRules rulesT` ALSO
+    succeeds with some `wT'` having the EXACT SAME `prefixSlice L` and `StepRel wT'.steps wTB'.steps`. -/
+theorem runRules_prefix_scope_isolation (L : Nat)
+    (wT wTB : World) (rulesT rulesB : Array ScopedRule)
+    (st : SymbolTable) (extKeys : Array (Option PublicKey))
+    (limits : RunLimits) (ffi : FfiTable)
+    (hrulesT : ∀ sr ∈ rulesT.toList,
+      IsPrefixOrigin L sr.origin ∧
+      IsPrefixScoped L sr.origin sr.rule.scopes sr.blockScopes st.publicKeys extKeys)
+    (hrulesB : ∀ sr ∈ rulesB.toList, ∃ k ≥ L + 1, sr.origin = .block k)
+    (hslice : prefixSlice L wT.facts = prefixSlice L wTB.facts)
+    (hsize : wT.facts.size ≤ wTB.facts.size)
+    (hiter : wT.iterations = wTB.iterations)
+    (hrel : StepRel limits.maxSteps wT.steps wTB.steps)
+    (wTB' : World)
+    (hrunTB : wTB.runRules (rulesT ++ rulesB) st extKeys limits ffi = .ok wTB') :
+    ∃ wT', wT.runRules rulesT st extKeys limits ffi = .ok wT' ∧
+      prefixSlice L wT'.facts = prefixSlice L wTB'.facts ∧
+      StepRel limits.maxSteps wT'.steps wTB'.steps := by
+  unfold World.runRules at hrunTB ⊢
+  by_cases hmaxTB : wTB.facts.size > limits.maxFacts.toNat
+  · simp [hmaxTB, Except.bind, bind] at hrunTB
+  · have hmaxT : ¬ (wT.facts.size > limits.maxFacts.toNat) := by omega
+    simp only [hmaxTB, ↓reduceIte] at hrunTB
+    simp only [hmaxT, ↓reduceIte]
+    let mapFn := fun sr : ScopedRule =>
+      (sr, resolveTrustedOrigins sr.origin sr.rule.scopes sr.blockScopes st.publicKeys extKeys)
+    let rrT := rulesT.map mapFn
+    let rrB := rulesB.map mapFn
+    have hrrT : ∀ p ∈ rrT.toList, IsPrefixOrigin L p.1.origin ∧ IsPrefixTrusted L p.2 := by
+      intro p hp; rw [Array.toList_map, List.mem_map] at hp; rcases hp with ⟨sr, hsr, rfl⟩; exact hrulesT sr hsr
+    have hrrB : ∀ p ∈ rrB.toList, ∃ k ≥ L + 1, p.1.origin = .block k := by
+      intro p hp; rw [Array.toList_map, List.mem_map] at hp; rcases hp with ⟨sr, hsr, rfl⟩; exact hrulesB sr hsr
+    by_cases hemptyT : rulesT.isEmpty
+    · simp only [hemptyT, ↓reduceIte, pure, Except.pure]
+      have hrrTEmpty : rrT = #[] := by
+        have : rulesT = #[] := by cases rulesT with | mk l => cases l with | nil => rfl | cons _ _ => simp at hemptyT
+        simp [rrT, this]
+      by_cases hemptyTB : (rulesT ++ rulesB).isEmpty
+      · simp only [hemptyTB, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hrunTB
+        subst hrunTB; exact ⟨wT, rfl, hslice, hrel⟩
+      · simp only [hemptyTB, Bool.false_eq_true, ↓reduceIte] at hrunTB
+        rw [show (rulesT ++ rulesB).map mapFn = rrT ++ rrB from Array.map_append] at hrunTB
+        have hfixedEmpty : ∀ s1 s2, StepRel limits.maxSteps s1 s2 →
+            ∀ mid s2', (rrT.toList.foldlM (init := #[]) fun acc (sr, t) =>
+              World.runSingleRule wTB sr t st limits ffi acc).run.run s2 = (.ok mid, s2') → mid = #[] := by
+          intro _ s2 _ mid s2' hm; simp only [hrrTEmpty, Array.toList_empty, List.foldlM_nil] at hm
+          exact (Except.ok.inj (Prod.mk.inj hm).1).symm
+        obtain ⟨hsl', hst'⟩ := iterate_tail_preserves_prefix_slice L st limits ffi rrT rrB hrrT hrrB
+          (if wTB.iterations ≥ limits.maxIterations then 0 else (limits.maxIterations - wTB.iterations).toNat)
+          wTB wTB' hfixedEmpty (StepRel.capRight hrel) hrunTB
+        exact ⟨wT, rfl, hslice.trans hsl'.symm, StepRel.trans hrel hst'⟩
+    · have hemptyTB : (rulesT ++ rulesB).isEmpty = false := by
+        cases rulesT with | mk l => cases l with | nil => simp at hemptyT | cons _ _ => simp
+      simp only [hemptyT, Bool.false_eq_true, ↓reduceIte]
+      simp only [hemptyTB, Bool.false_eq_true, ↓reduceIte] at hrunTB
+      rw [show (rulesT ++ rulesB).map mapFn = rrT ++ rrB from Array.map_append] at hrunTB
+      rw [hiter]
+      suffices hiterMain : ∀ (fuel : Nat) (cT cTB : World),
+          prefixSlice L cT.facts = prefixSlice L cTB.facts →
+          cT.facts.size ≤ cTB.facts.size →
+          StepRel limits.maxSteps cT.steps cTB.steps →
+          World.runRules.iterate st limits ffi (rrT ++ rrB) fuel cTB = .ok wTB' →
+          ∃ wT', World.runRules.iterate st limits ffi rrT fuel cT = .ok wT' ∧
+            prefixSlice L wT'.facts = prefixSlice L wTB'.facts ∧
+            StepRel limits.maxSteps wT'.steps wTB'.steps from
+        hiterMain _ wT wTB hslice hsize hrel hrunTB
+      intro fuel
+      induction fuel with
+      | zero => intro _ _ _ _ _ htb; simp [World.runRules.iterate] at htb
+      | succ fuel' ih =>
+          intro cT cTB hsl hsz hrl htb
+          rw [World.runRules.iterate.eq_2, array_foldlM_append_run] at htb
+          rw [World.runRules.iterate.eq_2]
+          cases hTB_T : (rrT.toList.foldlM (init := #[]) fun pending (sr, t) =>
+              World.runSingleRule cTB sr t st limits ffi pending).run.run cTB.steps with
+          | mk rT sTB_A =>
+              rw [hTB_T] at htb
+              cases rT with
+              | error _ => cases htb
+              | ok newFactsT =>
+                  obtain ⟨sT_A, hT_T, hrelA⟩ := foldlM_runSingleRule_prefix_shift L cT cTB rrT.toList st limits ffi
+                    hrrT hsl hsz #[] cT.steps cTB.steps hrl newFactsT sTB_A hTB_T
+                  have hT_T_arr : (rrT.foldlM (init := #[]) fun pending (sr, t) =>
+                      World.runSingleRule cT sr t st limits ffi pending).run.run cT.steps = (.ok newFactsT, sT_A) := by
+                    simpa [Array.foldlM_toList] using hT_T
+                  rw [hT_T_arr]
+                  dsimp only at htb
+                  cases hTB_B : (rrB.toList.foldlM (init := newFactsT) fun pending (sr, t) =>
+                      World.runSingleRule cTB sr t st limits ffi pending).run.run sTB_A with
+                  | mk rB sTB_B =>
+                      rw [hTB_B] at htb
+                      cases rB with
+                      | error _ => cases htb
+                      | ok newFactsTB =>
+                          obtain ⟨hslB, hszB, hmonoB⟩ := foldlM_runSingleRule_prefix_attenuation_props L cTB rrB.toList st limits ffi
+                            hrrB newFactsT sTB_A (StepRel.capRight hrelA) newFactsTB sTB_B hTB_B
+                          have hrelB := StepRel.trans hrelA hmonoB
+                          have hslNext : prefixSlice L (cT.facts ++ newFactsT) = prefixSlice L (cTB.facts ++ newFactsTB) := by
+                            unfold prefixSlice at hsl hslB ⊢
+                            rw [Array.toList_append, Array.toList_append, List.filter_append, List.filter_append, hsl, hslB]
+                          have hszNext : (cT.facts ++ newFactsT).size ≤ (cTB.facts ++ newFactsTB).size := by
+                            simp only [Array.size_append]; omega
+                          dsimp only at htb ⊢
+                          by_cases hEmptyT : newFactsT.isEmpty
+                          · simp only [hEmptyT, ↓reduceIte]
+                            have hnfTEmpty : newFactsT = #[] := by
+                              cases newFactsT with | mk l => cases l with | nil => rfl | cons _ _ => simp at hEmptyT
+                            split at htb
+                            · simp only [Except.ok.injEq] at htb; subst htb
+                              exact ⟨{ facts := cT.facts ++ newFactsT, iterations := cT.iterations + 1, steps := sT_A },
+                                rfl, hslNext, hrelB⟩
+                            · let nextT : World := { facts := cT.facts ++ newFactsT, iterations := cT.iterations + 1, steps := sT_A }
+                              let nextTB : World := { facts := cTB.facts ++ newFactsTB, iterations := cTB.iterations + 1, steps := sTB_B }
+                              have hfixedNext : ∀ s1 s2, StepRel limits.maxSteps s1 s2 →
+                                  ∀ mid' s2', (rrT.toList.foldlM (init := #[]) fun acc (sr, t) =>
+                                    World.runSingleRule nextTB sr t st limits ffi acc).run.run s2 = (.ok mid', s2') → mid' = #[] := by
+                                intro s1 s2 hrel12 mid' s2' hnextT
+                                obtain ⟨s1', hcT1, _⟩ := foldlM_runSingleRule_prefix_shift L cT nextTB rrT.toList st limits ffi
+                                  hrrT (by simpa [nextTB, hnfTEmpty] using hslNext)
+                                  (by simpa [nextTB, hnfTEmpty] using hszNext) #[] s1 s2 hrel12 mid' s2' hnextT
+                                exact (foldlM_runSingleRule_prefix_step_irrel L cT rrT.toList st limits ffi hrrT
+                                  s1 cT.steps s1' sT_A mid' newFactsT (StepRel.capLeft hrel12) (StepRel.capLeft hrl)
+                                  hcT1 hT_T).trans hnfTEmpty
+                              obtain ⟨hslFin, hstFin⟩ := iterate_tail_preserves_prefix_slice L st limits ffi rrT rrB
+                                hrrT hrrB fuel' nextTB wTB' hfixedNext (StepRel.capRight hrelB) htb
+                              exact ⟨nextT, rfl, hslNext.trans hslFin.symm, StepRel.trans hrelB hstFin⟩
+                          · simp only [hEmptyT, Bool.false_eq_true, ↓reduceIte]
+                            have hNonEmptyTB : newFactsTB.isEmpty = false := by
+                              cases hne : newFactsTB.isEmpty with
+                              | false => rfl
+                              | true =>
+                                  have h0 : newFactsTB.size = 0 := Array.isEmpty_iff_size_eq_zero.mp hne
+                                  exact absurd (Array.isEmpty_iff_size_eq_zero.mpr (by omega)) hEmptyT
+                            simp only [hNonEmptyTB, Bool.false_eq_true, ↓reduceIte] at htb
+                            exact ih
+                              { facts := cT.facts ++ newFactsT, iterations := cT.iterations + 1, steps := sT_A }
+                              { facts := cTB.facts ++ newFactsTB, iterations := cTB.iterations + 1, steps := sTB_B }
+                              hslNext hszNext hrelB htb
 
 /-- **Theorem 4d (Scope Isolation for `World.runRules`)**:
     Given a token world `wT` with authority-scoped rules `rulesT`, and an attenuated world `wTB`
@@ -378,127 +565,18 @@ theorem runRules_authority_scope_isolation
     ∃ wT', wT.runRules rulesT st extKeys limits ffi = .ok wT' ∧
       trustedSlice authorityTrustedOrigins wT'.facts = trustedSlice authorityTrustedOrigins wTB'.facts ∧
       StepRel limits.maxSteps wT'.steps wTB'.steps := by
-  unfold World.runRules at hrunTB ⊢
-  by_cases hmaxTB : wTB.facts.size > limits.maxFacts.toNat
-  · simp [hmaxTB, Except.bind, bind] at hrunTB
-  · have hmaxT : ¬ (wT.facts.size > limits.maxFacts.toNat) := by omega
-    simp only [hmaxTB, ↓reduceIte] at hrunTB
-    simp only [hmaxT, ↓reduceIte]
-    let mapFn := fun sr : ScopedRule =>
-      (sr, resolveTrustedOrigins sr.origin sr.rule.scopes sr.blockScopes st.publicKeys extKeys)
-    let rrT := rulesT.map mapFn
-    let rrB := rulesB.map mapFn
-    have hrrT : ∀ p ∈ rrT.toList, (p.1.origin = .authorizer ∨ p.1.origin = .block 0) ∧ p.2 = authorityTrustedOrigins := by
-      intro p hp; rw [Array.toList_map, List.mem_map] at hp; rcases hp with ⟨sr, hsr, rfl⟩; exact hrulesT sr hsr
-    have hrrB : ∀ p ∈ rrB.toList, ∃ k ≥ 1, p.1.origin = .block k := by
-      intro p hp; rw [Array.toList_map, List.mem_map] at hp; rcases hp with ⟨sr, hsr, rfl⟩; exact hrulesB sr hsr
-    by_cases hemptyT : rulesT.isEmpty
-    · simp only [hemptyT, ↓reduceIte, pure, Except.pure]
-      have hrrTEmpty : rrT = #[] := by
-        have : rulesT = #[] := by cases rulesT with | mk l => cases l with | nil => rfl | cons _ _ => simp at hemptyT
-        simp [rrT, this]
-      by_cases hemptyTB : (rulesT ++ rulesB).isEmpty
-      · simp only [hemptyTB, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hrunTB
-        subst hrunTB; exact ⟨wT, rfl, hslice, hrel⟩
-      · simp only [hemptyTB, Bool.false_eq_true, ↓reduceIte] at hrunTB
-        rw [show (rulesT ++ rulesB).map mapFn = rrT ++ rrB from Array.map_append] at hrunTB
-        have hfixedEmpty : ∀ s1 s2, StepRel limits.maxSteps s1 s2 →
-            ∀ mid s2', (rrT.toList.foldlM (init := #[]) fun acc (sr, t) =>
-              World.runSingleRule wTB sr t st limits ffi acc).run.run s2 = (.ok mid, s2') → mid = #[] := by
-          intro _ s2 _ mid s2' hm; simp only [hrrTEmpty, Array.toList_empty, List.foldlM_nil] at hm
-          exact (Except.ok.inj (Prod.mk.inj hm).1).symm
-        obtain ⟨hsl', hst'⟩ := iterate_tail_preserves_authority_slice st limits ffi rrT rrB hrrT hrrB
-          (if wTB.iterations ≥ limits.maxIterations then 0 else (limits.maxIterations - wTB.iterations).toNat)
-          wTB wTB' hfixedEmpty (StepRel.capRight hrel) hrunTB
-        exact ⟨wT, rfl, hslice.trans hsl'.symm, StepRel.trans hrel hst'⟩
-    · have hemptyTB : (rulesT ++ rulesB).isEmpty = false := by
-        cases rulesT with | mk l => cases l with | nil => simp at hemptyT | cons _ _ => simp
-      simp only [hemptyT, Bool.false_eq_true, ↓reduceIte]
-      simp only [hemptyTB, Bool.false_eq_true, ↓reduceIte] at hrunTB
-      rw [show (rulesT ++ rulesB).map mapFn = rrT ++ rrB from Array.map_append] at hrunTB
-      rw [hiter]
-      suffices hiterMain : ∀ (fuel : Nat) (cT cTB : World),
-          trustedSlice authorityTrustedOrigins cT.facts = trustedSlice authorityTrustedOrigins cTB.facts →
-          cT.facts.size ≤ cTB.facts.size →
-          StepRel limits.maxSteps cT.steps cTB.steps →
-          World.runRules.iterate st limits ffi (rrT ++ rrB) fuel cTB = .ok wTB' →
-          ∃ wT', World.runRules.iterate st limits ffi rrT fuel cT = .ok wT' ∧
-            trustedSlice authorityTrustedOrigins wT'.facts = trustedSlice authorityTrustedOrigins wTB'.facts ∧
-            StepRel limits.maxSteps wT'.steps wTB'.steps from
-        hiterMain _ wT wTB hslice hsize hrel hrunTB
-      intro fuel
-      induction fuel with
-      | zero => intro _ _ _ _ _ htb; simp [World.runRules.iterate] at htb
-      | succ fuel' ih =>
-          intro cT cTB hsl hsz hrl htb
-          rw [World.runRules.iterate.eq_2, array_foldlM_append_run] at htb
-          rw [World.runRules.iterate.eq_2]
-          cases hTB_T : (rrT.toList.foldlM (init := #[]) fun pending (sr, t) =>
-              World.runSingleRule cTB sr t st limits ffi pending).run.run cTB.steps with
-          | mk rT sTB_A =>
-              rw [hTB_T] at htb
-              cases rT with
-              | error _ => cases htb
-              | ok newFactsT =>
-                  obtain ⟨sT_A, hT_T, hrelA⟩ := foldlM_runSingleRule_authority_shift cT cTB rrT.toList st limits ffi
-                    hrrT hsl hsz #[] cT.steps cTB.steps hrl newFactsT sTB_A hTB_T
-                  have hT_T_arr : (rrT.foldlM (init := #[]) fun pending (sr, t) =>
-                      World.runSingleRule cT sr t st limits ffi pending).run.run cT.steps = (.ok newFactsT, sT_A) := by
-                    simpa [Array.foldlM_toList] using hT_T
-                  rw [hT_T_arr]
-                  dsimp only at htb
-                  cases hTB_B : (rrB.toList.foldlM (init := newFactsT) fun pending (sr, t) =>
-                      World.runSingleRule cTB sr t st limits ffi pending).run.run sTB_A with
-                  | mk rB sTB_B =>
-                      rw [hTB_B] at htb
-                      cases rB with
-                      | error _ => cases htb
-                      | ok newFactsTB =>
-                          obtain ⟨hslB, hszB, hmonoB⟩ := foldlM_runSingleRule_attenuation_props cTB rrB.toList st limits ffi
-                            hrrB newFactsT sTB_A (StepRel.capRight hrelA) newFactsTB sTB_B hTB_B
-                          have hrelB := StepRel.trans hrelA hmonoB
-                          have hslNext : trustedSlice authorityTrustedOrigins (cT.facts ++ newFactsT) =
-                              trustedSlice authorityTrustedOrigins (cTB.facts ++ newFactsTB) := by
-                            unfold trustedSlice at hsl hslB ⊢
-                            rw [Array.toList_append, Array.toList_append, List.filter_append, List.filter_append, hsl, hslB]
-                          have hszNext : (cT.facts ++ newFactsT).size ≤ (cTB.facts ++ newFactsTB).size := by
-                            simp only [Array.size_append]; omega
-                          dsimp only at htb ⊢
-                          by_cases hEmptyT : newFactsT.isEmpty
-                          · simp only [hEmptyT, ↓reduceIte]
-                            have hnfTEmpty : newFactsT = #[] := by
-                              cases newFactsT with | mk l => cases l with | nil => rfl | cons _ _ => simp at hEmptyT
-                            split at htb
-                            · simp only [Except.ok.injEq] at htb; subst htb
-                              exact ⟨{ facts := cT.facts ++ newFactsT, iterations := cT.iterations + 1, steps := sT_A },
-                                rfl, hslNext, hrelB⟩
-                            · let nextT : World := { facts := cT.facts ++ newFactsT, iterations := cT.iterations + 1, steps := sT_A }
-                              let nextTB : World := { facts := cTB.facts ++ newFactsTB, iterations := cTB.iterations + 1, steps := sTB_B }
-                              have hfixedNext : ∀ s1 s2, StepRel limits.maxSteps s1 s2 →
-                                  ∀ mid' s2', (rrT.toList.foldlM (init := #[]) fun acc (sr, t) =>
-                                    World.runSingleRule nextTB sr t st limits ffi acc).run.run s2 = (.ok mid', s2') → mid' = #[] := by
-                                intro s1 s2 hrel12 mid' s2' hnextT
-                                obtain ⟨s1', hcT1, _⟩ := foldlM_runSingleRule_authority_shift cT nextTB rrT.toList st limits ffi
-                                  hrrT (by simpa [nextTB, hnfTEmpty] using hslNext)
-                                  (by simpa [nextTB, hnfTEmpty] using hszNext) #[] s1 s2 hrel12 mid' s2' hnextT
-                                exact (foldlM_runSingleRule_step_irrel cT rrT.toList st limits ffi hrrT
-                                  s1 cT.steps s1' sT_A mid' newFactsT (StepRel.capLeft hrel12) (StepRel.capLeft hrl)
-                                  hcT1 hT_T).trans hnfTEmpty
-                              obtain ⟨hslFin, hstFin⟩ := iterate_tail_preserves_authority_slice st limits ffi rrT rrB
-                                hrrT hrrB fuel' nextTB wTB' hfixedNext (StepRel.capRight hrelB) htb
-                              exact ⟨nextT, rfl, hslNext.trans hslFin.symm, StepRel.trans hrelB hstFin⟩
-                          · simp only [hEmptyT, Bool.false_eq_true, ↓reduceIte]
-                            have hNonEmptyTB : newFactsTB.isEmpty = false := by
-                              cases hne : newFactsTB.isEmpty with
-                              | false => rfl
-                              | true =>
-                                  have h0 : newFactsTB.size = 0 := Array.isEmpty_iff_size_eq_zero.mp hne
-                                  exact absurd (Array.isEmpty_iff_size_eq_zero.mpr (by omega)) hEmptyT
-                            simp only [hNonEmptyTB, Bool.false_eq_true, ↓reduceIte] at htb
-                            exact ih
-                              { facts := cT.facts ++ newFactsT, iterations := cT.iterations + 1, steps := sT_A }
-                              { facts := cTB.facts ++ newFactsTB, iterations := cTB.iterations + 1, steps := sTB_B }
-                              hslNext hszNext hrelB htb
+  have hrulesT' : ∀ sr ∈ rulesT.toList,
+      IsPrefixOrigin 0 sr.origin ∧
+      IsPrefixScoped 0 sr.origin sr.rule.scopes sr.blockScopes st.publicKeys extKeys := by
+    intro sr hsr
+    obtain ⟨horig, hauth⟩ := hrulesT sr hsr
+    exact ⟨(isPrefixOrigin_zero_iff sr.origin).mpr horig, by
+      unfold IsPrefixScoped; rw [hauth]; exact isPrefixTrusted_authority⟩
+  obtain ⟨wT', hrunT, hslice', hrel'⟩ := runRules_prefix_scope_isolation 0 wT wTB rulesT rulesB
+    st extKeys limits ffi hrulesT' hrulesB
+    (by simpa [prefixSlice_zero_eq_authority] using hslice)
+    hsize hiter hrel wTB' hrunTB
+  exact ⟨wT', hrunT, by simpa [prefixSlice_zero_eq_authority] using hslice', hrel'⟩
 
 /-- `evalChecks` over `checksT ++ checksB` returning `#[]` implies `checksT` returns `#[]` on
     any scope-isolated world with `StepRel`, and preserves `StepRel` up to the final step count. -/
@@ -590,6 +668,55 @@ def Authorizes (w : World) (rules : Array ScopedRule) (checks : Array ScopedChec
     (limits : RunLimits) (ffi : FfiTable) (policyIndex : Nat) : Prop :=
   AuthorizesScoped w rules checks policies st #[] extKeys limits ffi policyIndex
 
+/-- **`(L + 1)`-Block Prefix Attenuation Monotonicity**:
+    Given a prefix-scoped world `wT` and any extended world `wTB` preserving `prefixSlice L`
+    (`wT.facts.size ≤ wTB.facts.size`, `wTB.steps = wT.steps`, `wTB.iterations = wT.iterations`)
+    together with any suffix-block rules `rulesB` (`origin = .block k`, `k ≥ L + 1`) and
+    arbitrary suffix checks `checksB`, if `wTB` authorizes with `policyIndex`, then `wT`
+    also authorizes with `policyIndex`. -/
+theorem attenuation_monotonicity_prefix (L : Nat)
+    (wT wTB : World) (rulesT rulesB : Array ScopedRule)
+    (checksT checksB : Array ScopedCheck) (policies : Array Policy)
+    (st : SymbolTable) (authorizerScopes : Array Scope)
+    (extKeys : Array (Option PublicKey))
+    (limits : RunLimits) (ffi : FfiTable) (policyIndex : Nat)
+    (hcap : StepCapOk limits.maxSteps wT.steps)
+    (hslice0 : prefixSlice L wT.facts = prefixSlice L wTB.facts)
+    (hsize0 : wT.facts.size ≤ wTB.facts.size)
+    (hsteps0 : wTB.steps = wT.steps)
+    (hiter0 : wTB.iterations = wT.iterations)
+    (hrulesT : ∀ sr ∈ rulesT.toList,
+      IsPrefixOrigin L sr.origin ∧
+      IsPrefixScoped L sr.origin sr.rule.scopes sr.blockScopes st.publicKeys extKeys)
+    (hchecksT : ∀ sc ∈ checksT.toList, ∀ q ∈ sc.check.queries.toList,
+      IsPrefixScoped L sc.origin q.scopes sc.blockScopes st.publicKeys extKeys)
+    (hpolicies : ∀ pol ∈ policies.toList, ∀ q ∈ pol.queries.toList,
+      IsPrefixScoped L .authorizer q.scopes authorizerScopes st.publicKeys extKeys)
+    (hrulesB : ∀ sr ∈ rulesB.toList, ∃ k ≥ L + 1, sr.origin = .block k)
+    (hallowTB : AuthorizesScoped wTB (rulesT ++ rulesB) (checksT ++ checksB)
+      policies st authorizerScopes extKeys limits ffi policyIndex) :
+    AuthorizesScoped wT rulesT checksT policies st authorizerScopes extKeys limits ffi policyIndex := by
+  rcases hallowTB with ⟨wTB1, wTB2, wTB3, hrunTB, hchkTB, hpolTB⟩
+  have hrel0 : StepRel limits.maxSteps wT.steps wTB.steps := by
+    rw [hsteps0]; exact hcap
+  obtain ⟨wT1, hrunT, hslice1, hrel1⟩ := runRules_prefix_scope_isolation L wT wTB
+    rulesT rulesB st extKeys limits ffi hrulesT hrulesB
+    hslice0 hsize0 hiter0.symm hrel0 wTB1 hrunTB
+  have hchkSlice : ∀ sc ∈ checksT.toList, ∀ q ∈ sc.check.queries.toList,
+      let t := resolveTrustedOrigins sc.origin q.scopes sc.blockScopes st.publicKeys extKeys
+      trustedSlice t wT1.facts = trustedSlice t wTB1.facts :=
+    fun sc hsc q hq => trustedSlice_eq_of_prefixSlice_eq (hchecksT sc hsc q hq) hslice1
+  obtain ⟨wT2, hchkT, hfwT2, hfwTB2, hrel2⟩ := evalChecks_attenuation_monotonicity wT1 wTB1 checksT checksB
+    st extKeys limits ffi hchkSlice hrel1 wTB2 hchkTB
+  have hpolSlice : ∀ pol ∈ policies.toList, ∀ q ∈ pol.queries.toList,
+      let t := resolveTrustedOrigins .authorizer q.scopes authorizerScopes st.publicKeys extKeys
+      trustedSlice t wT2.facts = trustedSlice t wTB2.facts :=
+    fun pol hpol q hq => trustedSlice_eq_of_prefixSlice_eq (hpolicies pol hpol q hq)
+      (by rw [hfwT2, hfwTB2]; exact hslice1)
+  obtain ⟨wT3, hpolT, _⟩ := evalPolicies_scope_isolation wT2 wTB2 policies st authorizerScopes extKeys limits ffi
+    hpolSlice hrel2 wTB3 (.allow policyIndex) hpolTB
+  exact ⟨wT1, wT2, wT3, hrunT, hchkT, hpolT⟩
+
 /-- **Multi-Block Attenuation Monotonicity**:
     Given an authority-scoped world `wT` and any attenuated world `wTB` preserving the
     authority-trusted fact slice (`wT.facts.size ≤ wTB.facts.size`, `wT.steps = wTB.steps`,
@@ -618,28 +745,19 @@ theorem attenuation_monotonicity_multi
     (hrulesB : ∀ sr ∈ rulesB.toList, ∃ k ≥ 1, sr.origin = .block k)
     (hallowTB : AuthorizesScoped wTB (rulesT ++ rulesB) (checksT ++ checksB)
       policies st authorizerScopes extKeys limits ffi policyIndex) :
-    AuthorizesScoped wT rulesT checksT policies st authorizerScopes extKeys limits ffi policyIndex := by
-  rcases hallowTB with ⟨wTB1, wTB2, wTB3, hrunTB, hchkTB, hpolTB⟩
-  have hrel0 : StepRel limits.maxSteps wT.steps wTB.steps := by
-    rw [hsteps0]; exact hcap
-  obtain ⟨wT1, hrunT, hslice1, hrel1⟩ := runRules_authority_scope_isolation wT wTB
-    rulesT rulesB st extKeys limits ffi hrulesT hrulesB
-    hslice0 hsize0 hiter0.symm hrel0 wTB1 hrunTB
-  have hchkSlice : ∀ sc ∈ checksT.toList, ∀ q ∈ sc.check.queries.toList,
-      let t := resolveTrustedOrigins sc.origin q.scopes sc.blockScopes st.publicKeys extKeys
-      trustedSlice t wT1.facts = trustedSlice t wTB1.facts := by
-    intro sc hsc q hq; have hauth := hchecksT sc hsc q hq; unfold IsAuthorityScoped at hauth
-    simpa [hauth] using hslice1
-  obtain ⟨wT2, hchkT, hfwT2, hfwTB2, hrel2⟩ := evalChecks_attenuation_monotonicity wT1 wTB1 checksT checksB
-    st extKeys limits ffi hchkSlice hrel1 wTB2 hchkTB
-  have hpolSlice : ∀ pol ∈ policies.toList, ∀ q ∈ pol.queries.toList,
-      let t := resolveTrustedOrigins .authorizer q.scopes authorizerScopes st.publicKeys extKeys
-      trustedSlice t wT2.facts = trustedSlice t wTB2.facts := by
-    intro pol hpol q hq; have hauth := hpolicies pol hpol q hq; unfold IsAuthorityScoped at hauth
-    simpa [hauth, hfwT2, hfwTB2] using hslice1
-  obtain ⟨wT3, hpolT, _⟩ := evalPolicies_scope_isolation wT2 wTB2 policies st authorizerScopes extKeys limits ffi
-    hpolSlice hrel2 wTB3 (.allow policyIndex) hpolTB
-  exact ⟨wT1, wT2, wT3, hrunT, hchkT, hpolT⟩
+    AuthorizesScoped wT rulesT checksT policies st authorizerScopes extKeys limits ffi policyIndex :=
+  attenuation_monotonicity_prefix 0 wT wTB rulesT rulesB checksT checksB policies
+    st authorizerScopes extKeys limits ffi policyIndex
+    hcap (by simpa [prefixSlice_zero_eq_authority] using hslice0) hsize0 hsteps0 hiter0
+    (fun sr hsr =>
+      let ⟨horig, hauth⟩ := hrulesT sr hsr
+      ⟨(isPrefixOrigin_zero_iff sr.origin).mpr horig, by
+        unfold IsPrefixScoped; rw [hauth]; exact isPrefixTrusted_authority⟩)
+    (fun sc hsc q hq => by
+      unfold IsPrefixScoped; rw [hchecksT sc hsc q hq]; exact isPrefixTrusted_authority)
+    (fun pol hpol q hq => by
+      unfold IsPrefixScoped; rw [hpolicies pol hpol q hq]; exact isPrefixTrusted_authority)
+    hrulesB hallowTB
 
 /-- **Theorem 5 (Attenuation Monotonicity)**:
     For any authority-scoped token + authorizer `(wT, rulesT, checksT, policies)` and any

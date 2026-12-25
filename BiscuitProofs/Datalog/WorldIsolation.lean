@@ -351,44 +351,22 @@ theorem runSingleRule_monotone (w : World) (sr : ScopedRule) (trusted : TrustedO
     (fun _ _ _ _ _ h _ => h)
     pending out s s' hcap h
 
-/-- Scope-isolated `runSingleRule`: an authority-scoped rule (`origin ∈ {.authorizer, .block 0}`,
-    `trusted = authorityTrustedOrigins`) derives the EXACT same facts on `w1` and `w2` when
-    their authority-trusted slices agree and `w1.facts.size ≤ w2.facts.size`. -/
-theorem runSingleRule_authority_shift (w1 w2 : World) (sr : ScopedRule)
+/-- Scope-isolated `runSingleRule` for an `(L + 1)`-block prefix: a prefix-scoped rule
+    (`IsPrefixOrigin L sr.origin`, `IsPrefixTrusted L trusted`) derives the EXACT same facts
+    on `w1` and `w2` when their prefix slices agree and `w1.facts.size ≤ w2.facts.size`. -/
+theorem runSingleRule_prefix_shift (L : Nat) (w1 w2 : World) (sr : ScopedRule)
+    (trusted : TrustedOrigins)
     (st : SymbolTable) (limits : RunLimits) (ffi : FfiTable) (pending : Array TaggedFact)
-    (hsrorig : sr.origin = .authorizer ∨ sr.origin = .block 0)
-    (hslice : trustedSlice authorityTrustedOrigins w1.facts = trustedSlice authorityTrustedOrigins w2.facts)
+    (hsrorig : IsPrefixOrigin L sr.origin)
+    (htrusted : IsPrefixTrusted L trusted)
+    (hslice : prefixSlice L w1.facts = prefixSlice L w2.facts)
     (hsize : w1.facts.size ≤ w2.facts.size)
     (s1 s2 : UInt64) (hrel : StepRel limits.maxSteps s1 s2)
     (out : Array TaggedFact) (s2' : UInt64)
-    (h2 : (World.runSingleRule w2 sr authorityTrustedOrigins st limits ffi pending).run.run s2 = (.ok out, s2')) :
-    ∃ s1', (World.runSingleRule w1 sr authorityTrustedOrigins st limits ffi pending).run.run s1 = (.ok out, s1') ∧
+    (h2 : (World.runSingleRule w2 sr trusted st limits ffi pending).run.run s2 = (.ok out, s2')) :
+    ∃ s1', (World.runSingleRule w1 sr trusted st limits ffi pending).run.run s1 = (.ok out, s1') ∧
       StepRel limits.maxSteps s1' s2' := by
-  have hmem_auth : ∀ (tf : TaggedFact), authorityTrustedOrigins.trusts tf.origins = true →
-      w1.facts.contains tf = w2.facts.contains tf := by
-    intro tf htr
-    have hcont (fs : Array TaggedFact) :
-        fs.contains tf = (trustedSlice authorityTrustedOrigins fs).any (tf == ·) := by
-      have h1 : fs.contains tf = fs.toList.any (tf == ·) := by simp [Array.contains, Array.any_toList]
-      rw [h1]; unfold trustedSlice
-      induction fs.toList with
-      | nil => rfl
-      | cons y ys ih =>
-          simp only [List.any_cons, List.filter_cons]
-          cases hyt : authorityTrustedOrigins.trusts y.origins with
-          | true => simp [ih]
-          | false =>
-              have hneq : (tf == y) = false := by
-                cases heq : (tf == y) with
-                | false => rfl
-                | true =>
-                    have hsplit : (tf.origins == y.origins && tf.fact == y.fact) = true := heq
-                    have ho : tf.origins = y.origins := eq_of_beq ((Bool.and_eq_true _ _).mp hsplit).1
-                    rw [← ho, htr] at hyt; cases hyt
-              simp [hneq, ih]
-    rw [hcont w1.facts, hcont w2.facts, hslice]
-  have hsrMem : sr.origin ∈ authorityTrustedOrigins.origins.toList := by
-    rcases hsrorig with h | h <;> simp [h, authorityTrustedOrigins]
+  have htrSlice := trustedSlice_eq_of_prefixSlice_eq htrusted hslice
   let ruleStep (w : World) : Bindings → Array Origin → Array TaggedFact → WorldM (MatchControl (Array TaggedFact)) :=
     fun binds origs acc => do
       let ok ← evalRuleExpressions sr.rule.expressions.toList binds st ffi limits.maxSteps
@@ -403,13 +381,13 @@ theorem runSingleRule_authority_shift (w1 w2 : World) (sr : ScopedRule)
         else pure (.cont (acc.push tf))
   unfold World.runSingleRule at h2 ⊢
   dsimp only at h2 ⊢
-  rw [computeCandidates_eq_of_trustedSlice_eq w1.facts w2.facts sr.rule.body authorityTrustedOrigins hslice]
+  rw [computeCandidates_eq_of_trustedSlice_eq w1.facts w2.facts sr.rule.body trusted htrSlice]
   obtain ⟨ctrl, s2a, hf2, hpost⟩ := esM_bind_elim _ _ s2 out s2' h2
   obtain ⟨s1a, hf1, hrel''⟩ := foldBodyMatches_shift_of_origins
-    (fun o => o ∈ authorityTrustedOrigins.origins.toList)
-    (computeCandidates w2.facts sr.rule.body authorityTrustedOrigins) #[] #[] limits.maxSteps pending
+    (IsPrefixOrigin L)
+    (computeCandidates w2.facts sr.rule.body trusted) #[] #[] limits.maxSteps pending
     (ruleStep w1) (ruleStep w2) s1 s2 hrel ctrl s2a (by simp)
-    (computeCandidates_origins_trusted w2.facts sr.rule.body authorityTrustedOrigins)
+    (fun pair hp tf htf o ho => htrusted o (computeCandidates_origins_trusted w2.facts sr.rule.body trusted pair hp tf htf o ho))
     (by
       intro binds origs acc t1 t2 c t2' horig hrt hm2
       obtain ⟨ok, ta2, he2, hm2⟩ := esM_bind_elim _ _ t2 c t2' hm2
@@ -426,10 +404,10 @@ theorem runSingleRule_authority_shift (w1 w2 : World) (sr : ScopedRule)
           | error e => rw [hinst, esM_throw_bind] at hm2; cases hm2
           | ok headFact =>
               rw [hinst] at hm2; dsimp only at hm2 ⊢; rw [esM_pure_bind] at hm2 ⊢
-              have htr : authorityTrustedOrigins.trusts (insertOrigin sr.origin origs) = true :=
-                (trusts_iff _ _).mpr fun o ho =>
-                  ((mem_insertOrigin_iff sr.origin o origs).mp ho).elim (fun h => h ▸ hsrMem) (horig o)
-              rw [hmem_auth { origins := insertOrigin sr.origin origs, fact := headFact } htr]
+              have hall : (insertOrigin sr.origin origs).all (isPrefixOriginBool L) = true :=
+                (all_isPrefixOriginBool_iff L _).mpr fun o ho =>
+                  ((mem_insertOrigin_iff sr.origin o origs).mp ho).elim (fun h => h ▸ hsrorig) (horig o)
+              rw [contains_eq_of_prefixSlice_eq hslice hall]
               split at hm2
               · rename_i hc; simp only [hc, ↓reduceIte, esM_pure_run] at hm2 ⊢
                 rcases Prod.mk.inj hm2 with ⟨hc', rfl⟩; cases hc'; exact ⟨ta1, rfl, hrela⟩
@@ -444,6 +422,25 @@ theorem runSingleRule_authority_shift (w1 w2 : World) (sr : ScopedRule)
   cases ctrl <;>
     (simp only [esM_pure_run] at hpost; rcases Prod.mk.inj hpost with ⟨hf, rfl⟩; cases hf
      exact ⟨s1a, esM_bind_intro _ _ s1 s1a s1a _ out hf1 rfl, hrel''⟩)
+
+/-- Scope-isolated `runSingleRule`: an authority-scoped rule (`origin ∈ {.authorizer, .block 0}`,
+    `trusted = authorityTrustedOrigins`) derives the EXACT same facts on `w1` and `w2` when
+    their authority-trusted slices agree and `w1.facts.size ≤ w2.facts.size`. -/
+theorem runSingleRule_authority_shift (w1 w2 : World) (sr : ScopedRule)
+    (st : SymbolTable) (limits : RunLimits) (ffi : FfiTable) (pending : Array TaggedFact)
+    (hsrorig : sr.origin = .authorizer ∨ sr.origin = .block 0)
+    (hslice : trustedSlice authorityTrustedOrigins w1.facts = trustedSlice authorityTrustedOrigins w2.facts)
+    (hsize : w1.facts.size ≤ w2.facts.size)
+    (s1 s2 : UInt64) (hrel : StepRel limits.maxSteps s1 s2)
+    (out : Array TaggedFact) (s2' : UInt64)
+    (h2 : (World.runSingleRule w2 sr authorityTrustedOrigins st limits ffi pending).run.run s2 = (.ok out, s2')) :
+    ∃ s1', (World.runSingleRule w1 sr authorityTrustedOrigins st limits ffi pending).run.run s1 = (.ok out, s1') ∧
+      StepRel limits.maxSteps s1' s2' :=
+  runSingleRule_prefix_shift 0 w1 w2 sr authorityTrustedOrigins st limits ffi pending
+    ((isPrefixOrigin_zero_iff sr.origin).mpr hsrorig)
+    isPrefixTrusted_authority
+    (by simpa [prefixSlice_zero_eq_authority] using hslice)
+    hsize s1 s2 hrel out s2' h2
 
 /-! ### 3. Query & Check Scope Isolation (`matchQueryOne`, `matchQueryAll`, `matchAnyQuery`, `evalCheck`, `evalPolicies`, `query`) -/
 
