@@ -1697,13 +1697,13 @@ private theorem runRules_iterate_symbolTable_ok {st₁ st₂ : SymbolTable}
               · simp only [hne] at h2 ⊢
                 exact ih _ hnextOk h2
 
-theorem runRules_symbolTable_ok {st₁ st₂ : SymbolTable}
+private theorem runRules_symbolTable_ok_of_resolve {st₁ st₂ : SymbolTable}
     (hext : SymbolTableExtends st₁ st₂) (w : World) (rules : Array ScopedRule)
     (extKeys₁ extKeys₂ : Array (Option PublicKey)) (limits : RunLimits) (ffi : FfiTable)
     (hw : WorldSymsOk st₁ w)
     (hrules : ∀ sr ∈ rules.toList,
-      (sr.origin = .authorizer ∨ sr.origin = .block 0) ∧
-      AllAuthorityScopes sr.rule.scopes ∧ AllAuthorityScopes sr.blockScopes ∧
+      resolveTrustedOrigins sr.origin sr.rule.scopes sr.blockScopes st₁.publicKeys extKeys₁ =
+      resolveTrustedOrigins sr.origin sr.rule.scopes sr.blockScopes st₂.publicKeys extKeys₂ ∧
       RuleSymsOk st₁ sr.rule)
     (hffi : FfiSymsOk st₁ ffi)
     {w' : World} (hrun2 : w.runRules rules st₂ extKeys₂ limits ffi = .ok w') :
@@ -1723,15 +1723,34 @@ theorem runRules_symbolTable_ok {st₁ st₂ : SymbolTable}
         simp only [Array.toList_map]
         apply List.map_congr_left
         intro sr hsr
-        obtain ⟨horig, hrs, hbs, _⟩ := hrules sr hsr
-        rw [resolveTrustedOrigins_of_allAuthorityScopes sr.origin sr.rule.scopes sr.blockScopes st₁.publicKeys extKeys₁ horig hrs hbs,
-            resolveTrustedOrigins_of_allAuthorityScopes sr.origin sr.rule.scopes sr.blockScopes st₂.publicKeys extKeys₂ horig hrs hbs]
+        rw [(hrules sr hsr).1]
       rw [hmap]
       have hrr : ∀ p ∈ (rules.map fun sr => (sr, resolveTrustedOrigins sr.origin sr.rule.scopes sr.blockScopes st₂.publicKeys extKeys₂)).toList,
           RuleSymsOk st₁ p.1.rule := by
         intro p hp; rw [Array.toList_map, List.mem_map] at hp
-        rcases hp with ⟨sr, hsr, rfl⟩; exact (hrules sr hsr).2.2.2
+        rcases hp with ⟨sr, hsr, rfl⟩; exact (hrules sr hsr).2
       exact runRules_iterate_symbolTable_ok hext limits ffi _ hrr hffi _ w w' hw hrun2
+
+theorem runRules_symbolTable_ok {st₁ st₂ : SymbolTable}
+    (hext : SymbolTableExtends st₁ st₂) (w : World) (rules : Array ScopedRule)
+    (extKeys₁ extKeys₂ : Array (Option PublicKey)) (limits : RunLimits) (ffi : FfiTable)
+    (hw : WorldSymsOk st₁ w)
+    (hrules : ∀ sr ∈ rules.toList,
+      (sr.origin = .authorizer ∨ sr.origin = .block 0) ∧
+      AllAuthorityScopes sr.rule.scopes ∧ AllAuthorityScopes sr.blockScopes ∧
+      RuleSymsOk st₁ sr.rule)
+    (hffi : FfiSymsOk st₁ ffi)
+    {w' : World} (hrun2 : w.runRules rules st₂ extKeys₂ limits ffi = .ok w') :
+    w.runRules rules st₁ extKeys₁ limits ffi = .ok w' ∧ WorldSymsOk st₁ w' :=
+  runRules_symbolTable_ok_of_resolve hext w rules extKeys₁ extKeys₂ limits ffi hw
+    (fun sr hsr => by
+      obtain ⟨horig, hrs, hbs, hsyms⟩ := hrules sr hsr
+      exact ⟨(resolveTrustedOrigins_of_allAuthorityScopes sr.origin sr.rule.scopes sr.blockScopes
+                st₁.publicKeys extKeys₁ horig hrs hbs).trans
+             (resolveTrustedOrigins_of_allAuthorityScopes sr.origin sr.rule.scopes sr.blockScopes
+                st₂.publicKeys extKeys₂ horig hrs hbs).symm,
+             hsyms⟩)
+    hffi hrun2
 
 private theorem matchQuery_fold_symbolTable_eq {α : Type} {st₁ st₂ : SymbolTable}
     (hext : SymbolTableExtends st₁ st₂) (w : World) (q : Rule) (trusted : TrustedOrigins)
@@ -1784,25 +1803,26 @@ private theorem matchQueryAll_symbolTable_eq {st₁ st₂ : SymbolTable}
     (fun ok => if ok then pure (.cont (true, true)) else pure (.stop (true, false)))
     (fun | .stop (saw, ok) => pure (saw && ok) | .cont (saw, ok) => pure (saw && ok)) s hw hq hffi
 
-private theorem matchAnyQuery_symbolTable_eq {st₁ st₂ : SymbolTable}
+private theorem matchAnyQuery_symbolTable_eq_of_resolve {st₁ st₂ : SymbolTable}
     (origin : Origin) (blockScopes : Array Scope)
     (extKeys₁ extKeys₂ : Array (Option PublicKey))
     (m₁ m₂ : Rule → TrustedOrigins → WorldM Bool) (qs : List Rule) (s : UInt64)
-    (horig : origin = .authorizer ∨ origin = .block 0)
-    (hbs : AllAuthorityScopes blockScopes)
-    (hqs : ∀ q ∈ qs, AllAuthorityScopes q.scopes ∧
-      ∀ sc, (m₁ q authorityTrustedOrigins).run.run sc = (m₂ q authorityTrustedOrigins).run.run sc) :
+    (hqs : ∀ q ∈ qs,
+      resolveTrustedOrigins origin q.scopes blockScopes st₁.publicKeys extKeys₁ =
+      resolveTrustedOrigins origin q.scopes blockScopes st₂.publicKeys extKeys₂ ∧
+      ∀ sc,
+        (m₁ q (resolveTrustedOrigins origin q.scopes blockScopes st₂.publicKeys extKeys₂)).run.run sc =
+        (m₂ q (resolveTrustedOrigins origin q.scopes blockScopes st₂.publicKeys extKeys₂)).run.run sc) :
     (World.matchAnyQuery origin blockScopes st₁.publicKeys extKeys₁ m₁ qs).run.run s =
     (World.matchAnyQuery origin blockScopes st₂.publicKeys extKeys₂ m₂ qs).run.run s := by
   induction qs generalizing s with
   | nil => rfl
   | cons q rest ih =>
       unfold World.matchAnyQuery
-      have ⟨hqs0, hm0⟩ := hqs q (List.mem_cons_self ..)
-      rw [resolveTrustedOrigins_of_allAuthorityScopes origin q.scopes blockScopes st₁.publicKeys extKeys₁ horig hqs0 hbs,
-          resolveTrustedOrigins_of_allAuthorityScopes origin q.scopes blockScopes st₂.publicKeys extKeys₂ horig hqs0 hbs]
+      have ⟨htrEq, hm0⟩ := hqs q (List.mem_cons_self ..)
+      rw [htrEq]
       simp only [esM_bind_run, hm0 s]
-      cases (m₂ q authorityTrustedOrigins).run.run s with
+      cases (m₂ q (resolveTrustedOrigins origin q.scopes blockScopes st₂.publicKeys extKeys₂)).run.run s with
       | mk r s' =>
           cases r with
           | error _ => rfl
@@ -1820,48 +1840,67 @@ private theorem evalCheck_facts_eq (w nw : World) (sc : ScopedCheck) (st : Symbo
   · cases hc
   · simp only [Except.ok.injEq, Prod.mk.injEq] at hc; rw [← hc.1]
 
-private theorem evalCheck_symbolTable_ok {st₁ st₂ : SymbolTable}
+private theorem evalChecks_facts_eq (w w' : World) (checks : Array ScopedCheck)
+    (st : SymbolTable) (extKeys : Array (Option PublicKey))
+    (limits : RunLimits) (ffi : FfiTable) (failed : Array (Origin × Nat))
+    (hchk : w.evalChecks checks st extKeys limits ffi = .ok (w', failed)) :
+    w'.facts = w.facts := by
+  unfold World.evalChecks at hchk
+  rw [← Array.foldlM_toList] at hchk
+  exact list_foldlM_except_unary _
+    (fun a b : World × Array (Origin × Nat) => b.1.facts = a.1.facts) (fun _ => True)
+    (fun _ _ => rfl) (fun _ _ _ h1 h2 => h2.trans h1) (fun _ _ _ => trivial)
+    checks.toList
+    (fun sc _ acc out _ hstep => by
+      simp only [Bind.bind, Except.bind] at hstep
+      cases hc : acc.1.evalCheck sc st extKeys limits ffi with
+      | error _ => rw [hc] at hstep; cases hstep
+      | ok res =>
+          rw [hc] at hstep; cases hstep
+          exact evalCheck_facts_eq acc.1 res.1 sc st extKeys limits ffi res.2 hc)
+    (w, #[]) (w', failed) trivial hchk
+
+private theorem evalCheck_symbolTable_ok_of_resolve {st₁ st₂ : SymbolTable}
     (hext : SymbolTableExtends st₁ st₂) (cw : World) (sc : ScopedCheck)
     (extKeys₁ extKeys₂ : Array (Option PublicKey)) (limits : RunLimits) (ffi : FfiTable)
     (hcw : WorldSymsOk st₁ cw)
-    (horig : sc.origin = .authorizer ∨ sc.origin = .block 0)
-    (hbs : AllAuthorityScopes sc.blockScopes)
-    (hqs : ∀ q ∈ sc.check.queries.toList, AllAuthorityScopes q.scopes)
+    (hresolve : ∀ q ∈ sc.check.queries.toList,
+      resolveTrustedOrigins sc.origin q.scopes sc.blockScopes st₁.publicKeys extKeys₁ =
+      resolveTrustedOrigins sc.origin q.scopes sc.blockScopes st₂.publicKeys extKeys₂)
     (hcs : CheckSymsOk st₁ sc.check) (hffi : FfiSymsOk st₁ ffi)
     {out : World × Bool} (hc2 : cw.evalCheck sc st₂ extKeys₂ limits ffi = .ok out) :
     cw.evalCheck sc st₁ extKeys₁ limits ffi = .ok out := by
+  have hrun : ∀ (m₁ m₂ : Rule → TrustedOrigins → WorldM Bool),
+      (∀ q ∈ sc.check.queries.toList, ∀ t s, (m₁ q t).run.run s = (m₂ q t).run.run s) →
+      (World.matchAnyQuery sc.origin sc.blockScopes st₁.publicKeys extKeys₁ m₁ sc.check.queries.toList).run.run cw.steps =
+      (World.matchAnyQuery sc.origin sc.blockScopes st₂.publicKeys extKeys₂ m₂ sc.check.queries.toList).run.run cw.steps :=
+    fun m₁ m₂ hm =>
+      matchAnyQuery_symbolTable_eq_of_resolve (st₁ := st₁) (st₂ := st₂)
+        sc.origin sc.blockScopes extKeys₁ extKeys₂ m₁ m₂ sc.check.queries.toList cw.steps
+        (fun q hq => ⟨hresolve q hq, fun s => hm q hq _ s⟩)
   unfold World.evalCheck at hc2 ⊢; dsimp only at hc2 ⊢
   cases hk : sc.check.kind with
   | one =>
       simp only [hk] at hc2 ⊢
-      rw [matchAnyQuery_symbolTable_eq (st₁ := st₁) (st₂ := st₂) sc.origin sc.blockScopes extKeys₁ extKeys₂
-        (fun q t => cw.matchQueryOne q t st₁ limits ffi) (fun q t => cw.matchQueryOne q t st₂ limits ffi)
-        sc.check.queries.toList cw.steps horig hbs
-        (fun q hq => ⟨hqs q hq, fun s => matchQueryOne_symbolTable_eq hext cw q authorityTrustedOrigins limits ffi s hcw (hcs q hq) hffi⟩)]
+      rw [hrun _ _ (fun q hq t s => matchQueryOne_symbolTable_eq hext cw q t limits ffi s hcw (hcs q hq) hffi)]
       exact hc2
   | all =>
       simp only [hk] at hc2 ⊢
-      rw [matchAnyQuery_symbolTable_eq (st₁ := st₁) (st₂ := st₂) sc.origin sc.blockScopes extKeys₁ extKeys₂
-        (fun q t => cw.matchQueryAll q t st₁ limits ffi) (fun q t => cw.matchQueryAll q t st₂ limits ffi)
-        sc.check.queries.toList cw.steps horig hbs
-        (fun q hq => ⟨hqs q hq, fun s => matchQueryAll_symbolTable_eq hext cw q authorityTrustedOrigins limits ffi s hcw (hcs q hq) hffi⟩)]
+      rw [hrun _ _ (fun q hq t s => matchQueryAll_symbolTable_eq hext cw q t limits ffi s hcw (hcs q hq) hffi)]
       exact hc2
   | reject =>
       simp only [hk, esM_map_run] at hc2 ⊢
-      rw [matchAnyQuery_symbolTable_eq (st₁ := st₁) (st₂ := st₂) sc.origin sc.blockScopes extKeys₁ extKeys₂
-        (fun q t => cw.matchQueryOne q t st₁ limits ffi) (fun q t => cw.matchQueryOne q t st₂ limits ffi)
-        sc.check.queries.toList cw.steps horig hbs
-        (fun q hq => ⟨hqs q hq, fun s => matchQueryOne_symbolTable_eq hext cw q authorityTrustedOrigins limits ffi s hcw (hcs q hq) hffi⟩)]
+      rw [hrun _ _ (fun q hq t s => matchQueryOne_symbolTable_eq hext cw q t limits ffi s hcw (hcs q hq) hffi)]
       exact hc2
 
-theorem evalChecks_symbolTable_ok {st₁ st₂ : SymbolTable}
+private theorem evalChecks_symbolTable_ok_of_resolve {st₁ st₂ : SymbolTable}
     (hext : SymbolTableExtends st₁ st₂) (w : World) (checks : Array ScopedCheck)
     (extKeys₁ extKeys₂ : Array (Option PublicKey)) (limits : RunLimits) (ffi : FfiTable)
     (hw : WorldSymsOk st₁ w)
     (hchecks : ∀ sc ∈ checks.toList,
-      (sc.origin = .authorizer ∨ sc.origin = .block 0) ∧
-      AllAuthorityScopes sc.blockScopes ∧
-      (∀ q ∈ sc.check.queries.toList, AllAuthorityScopes q.scopes) ∧
+      (∀ q ∈ sc.check.queries.toList,
+        resolveTrustedOrigins sc.origin q.scopes sc.blockScopes st₁.publicKeys extKeys₁ =
+        resolveTrustedOrigins sc.origin q.scopes sc.blockScopes st₂.publicKeys extKeys₂) ∧
       CheckSymsOk st₁ sc.check)
     (hffi : FfiSymsOk st₁ ffi)
     {res : World × Array (Origin × Nat)}
@@ -1886,11 +1925,81 @@ theorem evalChecks_symbolTable_ok {st₁ st₂ : SymbolTable}
       | ok mid =>
           rw [hc] at h2
           simp only [Except.ok.injEq] at h2; subst h2
-          obtain ⟨horig, hbs, hqs, hcs⟩ := hchecks sc hsc
-          rw [evalCheck_symbolTable_ok hext acc.1 sc extKeys₁ extKeys₂ limits ffi hacc horig hbs hqs hcs hffi hc]
+          obtain ⟨hres, hcs⟩ := hchecks sc hsc
+          rw [evalCheck_symbolTable_ok_of_resolve hext acc.1 sc extKeys₁ extKeys₂ limits ffi hacc hres hcs hffi hc]
           have hfeq := evalCheck_facts_eq acc.1 mid.1 sc st₂ extKeys₂ limits ffi mid.2 hc
           exact ⟨rfl, fun tf htf => hacc tf (hfeq ▸ htf)⟩)
     (w, #[]) res hw hchk2
+
+theorem evalChecks_symbolTable_ok {st₁ st₂ : SymbolTable}
+    (hext : SymbolTableExtends st₁ st₂) (w : World) (checks : Array ScopedCheck)
+    (extKeys₁ extKeys₂ : Array (Option PublicKey)) (limits : RunLimits) (ffi : FfiTable)
+    (hw : WorldSymsOk st₁ w)
+    (hchecks : ∀ sc ∈ checks.toList,
+      (sc.origin = .authorizer ∨ sc.origin = .block 0) ∧
+      AllAuthorityScopes sc.blockScopes ∧
+      (∀ q ∈ sc.check.queries.toList, AllAuthorityScopes q.scopes) ∧
+      CheckSymsOk st₁ sc.check)
+    (hffi : FfiSymsOk st₁ ffi)
+    {res : World × Array (Origin × Nat)}
+    (hchk2 : w.evalChecks checks st₂ extKeys₂ limits ffi = .ok res) :
+    w.evalChecks checks st₁ extKeys₁ limits ffi = .ok res :=
+  evalChecks_symbolTable_ok_of_resolve hext w checks extKeys₁ extKeys₂ limits ffi hw
+    (fun sc hsc => by
+      obtain ⟨horig, hbs, hqs, hcs⟩ := hchecks sc hsc
+      exact ⟨fun q hq =>
+        (resolveTrustedOrigins_of_allAuthorityScopes sc.origin q.scopes sc.blockScopes
+          st₁.publicKeys extKeys₁ horig (hqs q hq) hbs).trans
+        (resolveTrustedOrigins_of_allAuthorityScopes sc.origin q.scopes sc.blockScopes
+          st₂.publicKeys extKeys₂ horig (hqs q hq) hbs).symm,
+        hcs⟩)
+    hffi hchk2
+
+private theorem evalPolicies_symbolTable_ok_of_resolve {st₁ st₂ : SymbolTable}
+    (hext : SymbolTableExtends st₁ st₂) (w : World) (policies : Array Policy)
+    (authorizerScopes : Array Scope)
+    (extKeys₁ extKeys₂ : Array (Option PublicKey)) (limits : RunLimits) (ffi : FfiTable)
+    (hw : WorldSymsOk st₁ w)
+    (hpols : ∀ pol ∈ policies.toList,
+      (∀ q ∈ pol.queries.toList,
+        resolveTrustedOrigins .authorizer q.scopes authorizerScopes st₁.publicKeys extKeys₁ =
+        resolveTrustedOrigins .authorizer q.scopes authorizerScopes st₂.publicKeys extKeys₂) ∧
+      PolicySymsOk st₁ pol)
+    (hffi : FfiSymsOk st₁ ffi)
+    {res : World × PolicyOutcome}
+    (hpol2 : w.evalPolicies policies st₂ authorizerScopes extKeys₂ limits ffi = .ok res) :
+    w.evalPolicies policies st₁ authorizerScopes extKeys₁ limits ffi = .ok res := by
+  unfold World.evalPolicies at hpol2 ⊢; dsimp only at hpol2 ⊢
+  suffices hloop : ∀ (idx : Nat) (ps : List Policy) (s : UInt64),
+      (∀ pol ∈ ps,
+        (∀ q ∈ pol.queries.toList,
+          resolveTrustedOrigins .authorizer q.scopes authorizerScopes st₁.publicKeys extKeys₁ =
+          resolveTrustedOrigins .authorizer q.scopes authorizerScopes st₂.publicKeys extKeys₂) ∧
+        PolicySymsOk st₁ pol) →
+      (World.evalPolicies.loop w st₁ authorizerScopes extKeys₁ limits ffi idx ps).run.run s =
+      (World.evalPolicies.loop w st₂ authorizerScopes extKeys₂ limits ffi idx ps).run.run s by
+    rw [hloop 0 policies.toList w.steps hpols]; exact hpol2
+  intro idx ps; induction ps generalizing idx with
+  | nil => intro s _; rfl
+  | cons pol rest ih =>
+      intro s hps
+      unfold World.evalPolicies.loop
+      simp only [esM_bind_run]
+      obtain ⟨hres, hpsyms⟩ := hps pol (List.mem_cons_self ..)
+      rw [matchAnyQuery_symbolTable_eq_of_resolve (st₁ := st₁) (st₂ := st₂) .authorizer authorizerScopes extKeys₁ extKeys₂
+        (fun q t => w.matchQueryOne q t st₁ limits ffi) (fun q t => w.matchQueryOne q t st₂ limits ffi)
+        pol.queries.toList s
+        (fun q hq => ⟨hres q hq,
+          fun sc => matchQueryOne_symbolTable_eq hext w q _ limits ffi sc hw (hpsyms q hq) hffi⟩)]
+      cases (World.matchAnyQuery .authorizer authorizerScopes st₂.publicKeys extKeys₂
+          (fun q t => w.matchQueryOne q t st₂ limits ffi) pol.queries.toList).run.run s with
+      | mk r s' =>
+          cases r with
+          | error _ => rfl
+          | ok matched =>
+              cases matched
+              · exact ih (idx + 1) s' (fun p hp => hps p (List.mem_cons_of_mem _ hp))
+              · cases pol.kind <;> simp only [↓reduceIte]
 
 theorem evalPolicies_symbolTable_ok {st₁ st₂ : SymbolTable}
     (hext : SymbolTableExtends st₁ st₂) (w : World) (policies : Array Policy)
@@ -1903,33 +2012,48 @@ theorem evalPolicies_symbolTable_ok {st₁ st₂ : SymbolTable}
     (hffi : FfiSymsOk st₁ ffi)
     {res : World × PolicyOutcome}
     (hpol2 : w.evalPolicies policies st₂ authorizerScopes extKeys₂ limits ffi = .ok res) :
-    w.evalPolicies policies st₁ authorizerScopes extKeys₁ limits ffi = .ok res := by
-  unfold World.evalPolicies at hpol2 ⊢; dsimp only at hpol2 ⊢
-  suffices hloop : ∀ (idx : Nat) (ps : List Policy) (s : UInt64),
-      (∀ pol ∈ ps, (∀ q ∈ pol.queries.toList, AllAuthorityScopes q.scopes) ∧ PolicySymsOk st₁ pol) →
-      (World.evalPolicies.loop w st₁ authorizerScopes extKeys₁ limits ffi idx ps).run.run s =
-      (World.evalPolicies.loop w st₂ authorizerScopes extKeys₂ limits ffi idx ps).run.run s by
-    rw [hloop 0 policies.toList w.steps hpols]; exact hpol2
-  intro idx ps; induction ps generalizing idx with
-  | nil => intro s _; rfl
-  | cons pol rest ih =>
-      intro s hps
-      unfold World.evalPolicies.loop
-      simp only [esM_bind_run]
-      obtain ⟨hqs, hpsyms⟩ := hps pol (List.mem_cons_self ..)
-      rw [matchAnyQuery_symbolTable_eq (st₁ := st₁) (st₂ := st₂) .authorizer authorizerScopes extKeys₁ extKeys₂
-        (fun q t => w.matchQueryOne q t st₁ limits ffi) (fun q t => w.matchQueryOne q t st₂ limits ffi)
-        pol.queries.toList s (.inl rfl) hauthScopes
-        (fun q hq => ⟨hqs q hq, fun sc => matchQueryOne_symbolTable_eq hext w q authorityTrustedOrigins limits ffi sc hw (hpsyms q hq) hffi⟩)]
-      cases (World.matchAnyQuery .authorizer authorizerScopes st₂.publicKeys extKeys₂
-          (fun q t => w.matchQueryOne q t st₂ limits ffi) pol.queries.toList).run.run s with
-      | mk r s' =>
-          cases r with
-          | error _ => rfl
-          | ok matched =>
-              cases matched
-              · exact ih (idx + 1) s' (fun p hp => hps p (List.mem_cons_of_mem _ hp))
-              · cases pol.kind <;> simp only [↓reduceIte]
+    w.evalPolicies policies st₁ authorizerScopes extKeys₁ limits ffi = .ok res :=
+  evalPolicies_symbolTable_ok_of_resolve hext w policies authorizerScopes extKeys₁ extKeys₂ limits ffi hw
+    (fun pol hpol => by
+      obtain ⟨hqs, hpsyms⟩ := hpols pol hpol
+      exact ⟨fun q hq =>
+        (resolveTrustedOrigins_of_allAuthorityScopes .authorizer q.scopes authorizerScopes
+          st₁.publicKeys extKeys₁ (.inl rfl) (hqs q hq) hauthScopes).trans
+        (resolveTrustedOrigins_of_allAuthorityScopes .authorizer q.scopes authorizerScopes
+          st₂.publicKeys extKeys₂ (.inl rfl) (hqs q hq) hauthScopes).symm,
+        hpsyms⟩)
+    hffi hpol2
+
+private theorem authorizesScoped_symbolTable_eq_of_resolve {st₁ st₂ : SymbolTable}
+    (hext : SymbolTableExtends st₁ st₂) (w : World)
+    (rules : Array ScopedRule) (checks : Array ScopedCheck) (policies : Array Policy)
+    (authorizerScopes : Array Scope) (extKeys₁ extKeys₂ : Array (Option PublicKey))
+    (limits : RunLimits) (ffi : FfiTable) (idx : Nat)
+    (hw : WorldSymsOk st₁ w)
+    (hrules : ∀ sr ∈ rules.toList,
+      resolveTrustedOrigins sr.origin sr.rule.scopes sr.blockScopes st₁.publicKeys extKeys₁ =
+      resolveTrustedOrigins sr.origin sr.rule.scopes sr.blockScopes st₂.publicKeys extKeys₂ ∧
+      RuleSymsOk st₁ sr.rule)
+    (hchecks : ∀ sc ∈ checks.toList,
+      (∀ q ∈ sc.check.queries.toList,
+        resolveTrustedOrigins sc.origin q.scopes sc.blockScopes st₁.publicKeys extKeys₁ =
+        resolveTrustedOrigins sc.origin q.scopes sc.blockScopes st₂.publicKeys extKeys₂) ∧
+      CheckSymsOk st₁ sc.check)
+    (hpols : ∀ pol ∈ policies.toList,
+      (∀ q ∈ pol.queries.toList,
+        resolveTrustedOrigins .authorizer q.scopes authorizerScopes st₁.publicKeys extKeys₁ =
+        resolveTrustedOrigins .authorizer q.scopes authorizerScopes st₂.publicKeys extKeys₂) ∧
+      PolicySymsOk st₁ pol)
+    (hffi : FfiSymsOk st₁ ffi) :
+    AuthorizesScoped w rules checks policies st₂ authorizerScopes extKeys₂ limits ffi idx →
+    AuthorizesScoped w rules checks policies st₁ authorizerScopes extKeys₁ limits ffi idx := by
+  rintro ⟨w1, w2, w3, hrun, hchk, hpol⟩
+  obtain ⟨hrun1, hw1⟩ := runRules_symbolTable_ok_of_resolve hext w rules extKeys₁ extKeys₂ limits ffi hw hrules hffi hrun
+  have hchk1 := evalChecks_symbolTable_ok_of_resolve hext w1 checks extKeys₁ extKeys₂ limits ffi hw1 hchecks hffi hchk
+  have hfeq := evalChecks_facts_eq w1 w2 checks st₁ extKeys₁ limits ffi #[] hchk1
+  have hw2 : WorldSymsOk st₁ w2 := fun tf htf => hw1 tf (hfeq ▸ htf)
+  have hpol1 := evalPolicies_symbolTable_ok_of_resolve hext w2 policies authorizerScopes extKeys₁ extKeys₂ limits ffi hw2 hpols hffi hpol
+  exact ⟨w1, w2, w3, hrun1, hchk1, hpol1⟩
 
 /-- Full `AuthorizesScoped` invariance under append-only `SymbolTable` extension and extra
     third-party external keys, for authority-scoped, symbol-closed programs. -/
@@ -1953,29 +2077,30 @@ theorem authorizesScoped_symbolTable_eq {st₁ st₂ : SymbolTable}
       (∀ q ∈ pol.queries.toList, AllAuthorityScopes q.scopes) ∧ PolicySymsOk st₁ pol)
     (hffi : FfiSymsOk st₁ ffi) :
     AuthorizesScoped w rules checks policies st₂ authorizerScopes extKeys₂ limits ffi idx →
-    AuthorizesScoped w rules checks policies st₁ authorizerScopes extKeys₁ limits ffi idx := by
-  rintro ⟨w1, w2, w3, hrun, hchk, hpol⟩
-  obtain ⟨hrun1, hw1⟩ := runRules_symbolTable_ok hext w rules extKeys₁ extKeys₂ limits ffi hw hrules hffi hrun
-  have hchk1 := evalChecks_symbolTable_ok hext w1 checks extKeys₁ extKeys₂ limits ffi hw1 hchecks hffi hchk
-  have hw2 : WorldSymsOk st₁ w2 := by
-    have hfeq : w2.facts = w1.facts := by
-      unfold World.evalChecks at hchk1
-      rw [← Array.foldlM_toList] at hchk1
-      exact list_foldlM_except_unary _
-        (fun a b : World × Array (Origin × Nat) => b.1.facts = a.1.facts) (fun _ => True)
-        (fun _ _ => rfl) (fun _ _ _ h1 h2 => h2.trans h1) (fun _ _ _ => trivial)
-        checks.toList
-        (fun sc _ acc out _ hstep => by
-          simp only [Bind.bind, Except.bind] at hstep
-          cases hc : acc.1.evalCheck sc st₁ extKeys₁ limits ffi with
-          | error _ => rw [hc] at hstep; cases hstep
-          | ok res =>
-              rw [hc] at hstep; cases hstep
-              exact evalCheck_facts_eq acc.1 res.1 sc st₁ extKeys₁ limits ffi res.2 hc)
-        (w1, #[]) (w2, #[]) trivial hchk1
-    exact fun tf htf => hw1 tf (hfeq ▸ htf)
-  have hpol1 := evalPolicies_symbolTable_ok hext w2 policies authorizerScopes extKeys₁ extKeys₂ limits ffi hw2 hauthScopes hpols hffi hpol
-  exact ⟨w1, w2, w3, hrun1, hchk1, hpol1⟩
+    AuthorizesScoped w rules checks policies st₁ authorizerScopes extKeys₁ limits ffi idx :=
+  authorizesScoped_symbolTable_eq_of_resolve hext w rules checks policies authorizerScopes
+    extKeys₁ extKeys₂ limits ffi idx hw
+    (fun sr hsr => by
+      obtain ⟨horig, hrs, hbs, hsyms⟩ := hrules sr hsr
+      exact ⟨(resolveTrustedOrigins_of_allAuthorityScopes sr.origin sr.rule.scopes sr.blockScopes
+                st₁.publicKeys extKeys₁ horig hrs hbs).trans
+             (resolveTrustedOrigins_of_allAuthorityScopes sr.origin sr.rule.scopes sr.blockScopes
+                st₂.publicKeys extKeys₂ horig hrs hbs).symm, hsyms⟩)
+    (fun sc hsc => by
+      obtain ⟨horig, hbs, hqs, hcs⟩ := hchecks sc hsc
+      exact ⟨fun q hq =>
+        (resolveTrustedOrigins_of_allAuthorityScopes sc.origin q.scopes sc.blockScopes
+          st₁.publicKeys extKeys₁ horig (hqs q hq) hbs).trans
+        (resolveTrustedOrigins_of_allAuthorityScopes sc.origin q.scopes sc.blockScopes
+          st₂.publicKeys extKeys₂ horig (hqs q hq) hbs).symm, hcs⟩)
+    (fun pol hpol => by
+      obtain ⟨hqs, hpsyms⟩ := hpols pol hpol
+      exact ⟨fun q hq =>
+        (resolveTrustedOrigins_of_allAuthorityScopes .authorizer q.scopes authorizerScopes
+          st₁.publicKeys extKeys₁ (.inl rfl) (hqs q hq) hauthScopes).trans
+        (resolveTrustedOrigins_of_allAuthorityScopes .authorizer q.scopes authorizerScopes
+          st₂.publicKeys extKeys₂ (.inl rfl) (hqs q hq) hauthScopes).symm, hpsyms⟩)
+    hffi
 
 /-! ### 6. `(L + 1)`-Block Prefix Scope Resolution & Symbol-Table Invariance -/
 
@@ -2326,34 +2451,6 @@ theorem resolveTrustedOrigins_prefix_eq (L : Nat)
       · intro s hs; simp at hs; subst hs; exact ⟨trivial, trivial⟩
   rw [resolveScopeFold_prefix_eq L origin extKeys₁ extKeys₂ hext hextKeys _ (resolveBase origin) heff]
 
-private theorem matchAnyQuery_symbolTable_eq_of_resolve {st₁ st₂ : SymbolTable}
-    (origin : Origin) (blockScopes : Array Scope)
-    (extKeys₁ extKeys₂ : Array (Option PublicKey))
-    (m₁ m₂ : Rule → TrustedOrigins → WorldM Bool) (qs : List Rule) (s : UInt64)
-    (hqs : ∀ q ∈ qs,
-      resolveTrustedOrigins origin q.scopes blockScopes st₁.publicKeys extKeys₁ =
-      resolveTrustedOrigins origin q.scopes blockScopes st₂.publicKeys extKeys₂ ∧
-      ∀ sc,
-        (m₁ q (resolveTrustedOrigins origin q.scopes blockScopes st₂.publicKeys extKeys₂)).run.run sc =
-        (m₂ q (resolveTrustedOrigins origin q.scopes blockScopes st₂.publicKeys extKeys₂)).run.run sc) :
-    (World.matchAnyQuery origin blockScopes st₁.publicKeys extKeys₁ m₁ qs).run.run s =
-    (World.matchAnyQuery origin blockScopes st₂.publicKeys extKeys₂ m₂ qs).run.run s := by
-  induction qs generalizing s with
-  | nil => rfl
-  | cons q rest ih =>
-      unfold World.matchAnyQuery
-      have ⟨htrEq, hm0⟩ := hqs q (List.mem_cons_self ..)
-      rw [htrEq]
-      simp only [esM_bind_run, hm0 s]
-      cases (m₂ q (resolveTrustedOrigins origin q.scopes blockScopes st₂.publicKeys extKeys₂)).run.run s with
-      | mk r s' =>
-          cases r with
-          | error _ => rfl
-          | ok b =>
-              cases b
-              · exact ih s' (fun x hx => hqs x (List.mem_cons_of_mem _ hx))
-              · simp only [↓reduceIte]
-
 theorem runRules_prefix_symbolTable_ok (L : Nat) {st₁ st₂ : SymbolTable}
     (hext : SymbolTableExtendsFull st₁ st₂) (w : World) (rules : Array ScopedRule)
     (extKeys₁ extKeys₂ : Array (Option PublicKey))
@@ -2367,77 +2464,13 @@ theorem runRules_prefix_symbolTable_ok (L : Nat) {st₁ st₂ : SymbolTable}
       RuleSymsOk st₁ sr.rule)
     (hffi : FfiSymsOk st₁ ffi)
     {w' : World} (hrun2 : w.runRules rules st₂ extKeys₂ limits ffi = .ok w') :
-    w.runRules rules st₁ extKeys₁ limits ffi = .ok w' ∧ WorldSymsOk st₁ w' := by
-  unfold World.runRules at hrun2 ⊢
-  by_cases hmax : w.facts.size > limits.maxFacts.toNat
-  · simp [hmax, throw, throwThe, MonadExceptOf.throw, Bind.bind, Except.bind] at hrun2
-  · simp only [hmax, ↓reduceIte] at hrun2 ⊢
-    by_cases hempty : rules.isEmpty
-    · simp only [hempty, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hrun2 ⊢
-      subst hrun2; exact ⟨rfl, hw⟩
-    · simp only [hempty, Bool.false_eq_true, ↓reduceIte] at hrun2 ⊢
-      have hmap :
-          (rules.map fun sr => (sr, resolveTrustedOrigins sr.origin sr.rule.scopes sr.blockScopes st₁.publicKeys extKeys₁)) =
-          (rules.map fun sr => (sr, resolveTrustedOrigins sr.origin sr.rule.scopes sr.blockScopes st₂.publicKeys extKeys₂)) := by
-        apply Array.ext'
-        simp only [Array.toList_map]
-        apply List.map_congr_left
-        intro sr hsr
-        obtain ⟨horig, hrs, hbs, _⟩ := hrules sr hsr
-        rw [(resolveTrustedOrigins_prefix_eq L sr.origin sr.rule.scopes sr.blockScopes
-              extKeys₁ extKeys₂ horig hext hextKeys hrs hbs).1]
-      rw [hmap]
-      have hrr : ∀ p ∈ (rules.map fun sr => (sr, resolveTrustedOrigins sr.origin sr.rule.scopes sr.blockScopes st₂.publicKeys extKeys₂)).toList,
-          RuleSymsOk st₁ p.1.rule := by
-        intro p hp; rw [Array.toList_map, List.mem_map] at hp
-        rcases hp with ⟨sr, hsr, rfl⟩; exact (hrules sr hsr).2.2.2
-      exact runRules_iterate_symbolTable_ok hext.1 limits ffi _ hrr hffi _ w w' hw hrun2
-
-private theorem evalCheck_prefix_symbolTable_ok (L : Nat) {st₁ st₂ : SymbolTable}
-    (hext : SymbolTableExtendsFull st₁ st₂) (cw : World) (sc : ScopedCheck)
-    (extKeys₁ extKeys₂ : Array (Option PublicKey))
-    (hextKeys : ExtKeysExtendsPrefix L extKeys₁ extKeys₂)
-    (limits : RunLimits) (ffi : FfiTable)
-    (hcw : WorldSymsOk st₁ cw)
-    (horig : IsPrefixOrigin L sc.origin)
-    (hbs : ∀ s ∈ sc.blockScopes.toList, ScopePkOk st₁ s ∧ ScopeNoSuffixMatch L st₁.publicKeys extKeys₂ s)
-    (hqs : ∀ q ∈ sc.check.queries.toList,
-      ∀ s ∈ q.scopes.toList, ScopePkOk st₁ s ∧ ScopeNoSuffixMatch L st₁.publicKeys extKeys₂ s)
-    (hcs : CheckSymsOk st₁ sc.check) (hffi : FfiSymsOk st₁ ffi)
-    {out : World × Bool} (hc2 : cw.evalCheck sc st₂ extKeys₂ limits ffi = .ok out) :
-    cw.evalCheck sc st₁ extKeys₁ limits ffi = .ok out := by
-  unfold World.evalCheck at hc2 ⊢; dsimp only at hc2 ⊢
-  cases hk : sc.check.kind with
-  | one =>
-      simp only [hk] at hc2 ⊢
-      rw [matchAnyQuery_symbolTable_eq_of_resolve (st₁ := st₁) (st₂ := st₂) sc.origin sc.blockScopes extKeys₁ extKeys₂
-        (fun q t => cw.matchQueryOne q t st₁ limits ffi) (fun q t => cw.matchQueryOne q t st₂ limits ffi)
-        sc.check.queries.toList cw.steps
-        (fun q hq =>
-          ⟨(resolveTrustedOrigins_prefix_eq L sc.origin q.scopes sc.blockScopes
-              extKeys₁ extKeys₂ horig hext hextKeys (hqs q hq) hbs).1,
-           fun s => matchQueryOne_symbolTable_eq hext.1 cw q _ limits ffi s hcw (hcs q hq) hffi⟩)]
-      exact hc2
-  | all =>
-      simp only [hk] at hc2 ⊢
-      rw [matchAnyQuery_symbolTable_eq_of_resolve (st₁ := st₁) (st₂ := st₂) sc.origin sc.blockScopes extKeys₁ extKeys₂
-        (fun q t => cw.matchQueryAll q t st₁ limits ffi) (fun q t => cw.matchQueryAll q t st₂ limits ffi)
-        sc.check.queries.toList cw.steps
-        (fun q hq =>
-          ⟨(resolveTrustedOrigins_prefix_eq L sc.origin q.scopes sc.blockScopes
-              extKeys₁ extKeys₂ horig hext hextKeys (hqs q hq) hbs).1,
-           fun s => matchQueryAll_symbolTable_eq hext.1 cw q _ limits ffi s hcw (hcs q hq) hffi⟩)]
-      exact hc2
-  | reject =>
-      simp only [hk, esM_map_run] at hc2 ⊢
-      rw [matchAnyQuery_symbolTable_eq_of_resolve (st₁ := st₁) (st₂ := st₂) sc.origin sc.blockScopes extKeys₁ extKeys₂
-        (fun q t => cw.matchQueryOne q t st₁ limits ffi) (fun q t => cw.matchQueryOne q t st₂ limits ffi)
-        sc.check.queries.toList cw.steps
-        (fun q hq =>
-          ⟨(resolveTrustedOrigins_prefix_eq L sc.origin q.scopes sc.blockScopes
-              extKeys₁ extKeys₂ horig hext hextKeys (hqs q hq) hbs).1,
-           fun s => matchQueryOne_symbolTable_eq hext.1 cw q _ limits ffi s hcw (hcs q hq) hffi⟩)]
-      exact hc2
+    w.runRules rules st₁ extKeys₁ limits ffi = .ok w' ∧ WorldSymsOk st₁ w' :=
+  runRules_symbolTable_ok_of_resolve hext.1 w rules extKeys₁ extKeys₂ limits ffi hw
+    (fun sr hsr => by
+      obtain ⟨horig, hrs, hbs, hsyms⟩ := hrules sr hsr
+      exact ⟨(resolveTrustedOrigins_prefix_eq L sr.origin sr.rule.scopes sr.blockScopes
+                extKeys₁ extKeys₂ horig hext hextKeys hrs hbs).1, hsyms⟩)
+    hffi hrun2
 
 theorem evalChecks_prefix_symbolTable_ok (L : Nat) {st₁ st₂ : SymbolTable}
     (hext : SymbolTableExtendsFull st₁ st₂) (w : World) (checks : Array ScopedCheck)
@@ -2453,31 +2486,14 @@ theorem evalChecks_prefix_symbolTable_ok (L : Nat) {st₁ st₂ : SymbolTable}
     (hffi : FfiSymsOk st₁ ffi)
     {res : World × Array (Origin × Nat)}
     (hchk2 : w.evalChecks checks st₂ extKeys₂ limits ffi = .ok res) :
-    w.evalChecks checks st₁ extKeys₁ limits ffi = .ok res := by
-  unfold World.evalChecks at hchk2 ⊢
-  rw [← Array.foldlM_toList] at hchk2 ⊢
-  exact list_foldlM_except_ok_congr (Inv := fun acc => WorldSymsOk st₁ acc.1)
-    (fun (curW, failed) sc => do
-      let (nextW, passed) ← curW.evalCheck sc st₁ extKeys₁ limits ffi
-      let failed' := if passed then failed else failed.push (sc.origin, sc.checkIndex)
-      .ok (nextW, failed'))
-    (fun (curW, failed) sc => do
-      let (nextW, passed) ← curW.evalCheck sc st₂ extKeys₂ limits ffi
-      let failed' := if passed then failed else failed.push (sc.origin, sc.checkIndex)
-      .ok (nextW, failed'))
-    checks.toList
-    (fun sc hsc acc acc' hacc h2 => by
-      dsimp only [Bind.bind, Except.bind] at h2 ⊢
-      cases hc : acc.1.evalCheck sc st₂ extKeys₂ limits ffi with
-      | error _ => rw [hc] at h2; cases h2
-      | ok mid =>
-          rw [hc] at h2
-          simp only [Except.ok.injEq] at h2; subst h2
-          obtain ⟨horig, hbs, hqs, hcs⟩ := hchecks sc hsc
-          rw [evalCheck_prefix_symbolTable_ok L hext acc.1 sc extKeys₁ extKeys₂ hextKeys limits ffi hacc horig hbs hqs hcs hffi hc]
-          have hfeq := evalCheck_facts_eq acc.1 mid.1 sc st₂ extKeys₂ limits ffi mid.2 hc
-          exact ⟨rfl, fun tf htf => hacc tf (hfeq ▸ htf)⟩)
-    (w, #[]) res hw hchk2
+    w.evalChecks checks st₁ extKeys₁ limits ffi = .ok res :=
+  evalChecks_symbolTable_ok_of_resolve hext.1 w checks extKeys₁ extKeys₂ limits ffi hw
+    (fun sc hsc => by
+      obtain ⟨horig, hbs, hqs, hcs⟩ := hchecks sc hsc
+      exact ⟨fun q hq =>
+        (resolveTrustedOrigins_prefix_eq L sc.origin q.scopes sc.blockScopes
+          extKeys₁ extKeys₂ horig hext hextKeys (hqs q hq) hbs).1, hcs⟩)
+    hffi hchk2
 
 theorem evalPolicies_prefix_symbolTable_ok (L : Nat) {st₁ st₂ : SymbolTable}
     (hext : SymbolTableExtendsFull st₁ st₂) (w : World) (policies : Array Policy)
@@ -2493,38 +2509,14 @@ theorem evalPolicies_prefix_symbolTable_ok (L : Nat) {st₁ st₂ : SymbolTable}
     (hffi : FfiSymsOk st₁ ffi)
     {res : World × PolicyOutcome}
     (hpol2 : w.evalPolicies policies st₂ authorizerScopes extKeys₂ limits ffi = .ok res) :
-    w.evalPolicies policies st₁ authorizerScopes extKeys₁ limits ffi = .ok res := by
-  unfold World.evalPolicies at hpol2 ⊢; dsimp only at hpol2 ⊢
-  suffices hloop : ∀ (idx : Nat) (ps : List Policy) (s : UInt64),
-      (∀ pol ∈ ps,
-        (∀ q ∈ pol.queries.toList, ∀ s ∈ q.scopes.toList, ScopePkOk st₁ s ∧ ScopeNoSuffixMatch L st₁.publicKeys extKeys₂ s) ∧
-        PolicySymsOk st₁ pol) →
-      (World.evalPolicies.loop w st₁ authorizerScopes extKeys₁ limits ffi idx ps).run.run s =
-      (World.evalPolicies.loop w st₂ authorizerScopes extKeys₂ limits ffi idx ps).run.run s by
-    rw [hloop 0 policies.toList w.steps hpols]; exact hpol2
-  intro idx ps; induction ps generalizing idx with
-  | nil => intro s _; rfl
-  | cons pol rest ih =>
-      intro s hps
-      unfold World.evalPolicies.loop
-      simp only [esM_bind_run]
-      obtain ⟨hqs, hpsyms⟩ := hps pol (List.mem_cons_self ..)
-      rw [matchAnyQuery_symbolTable_eq_of_resolve (st₁ := st₁) (st₂ := st₂) .authorizer authorizerScopes extKeys₁ extKeys₂
-        (fun q t => w.matchQueryOne q t st₁ limits ffi) (fun q t => w.matchQueryOne q t st₂ limits ffi)
-        pol.queries.toList s
-        (fun q hq =>
-          ⟨(resolveTrustedOrigins_prefix_eq L .authorizer q.scopes authorizerScopes
-              extKeys₁ extKeys₂ (.inl rfl) hext hextKeys (hqs q hq) hauthScopes).1,
-           fun sc => matchQueryOne_symbolTable_eq hext.1 w q _ limits ffi sc hw (hpsyms q hq) hffi⟩)]
-      cases (World.matchAnyQuery .authorizer authorizerScopes st₂.publicKeys extKeys₂
-          (fun q t => w.matchQueryOne q t st₂ limits ffi) pol.queries.toList).run.run s with
-      | mk r s' =>
-          cases r with
-          | error _ => rfl
-          | ok matched =>
-              cases matched
-              · exact ih (idx + 1) s' (fun p hp => hps p (List.mem_cons_of_mem _ hp))
-              · cases pol.kind <;> simp only [↓reduceIte]
+    w.evalPolicies policies st₁ authorizerScopes extKeys₁ limits ffi = .ok res :=
+  evalPolicies_symbolTable_ok_of_resolve hext.1 w policies authorizerScopes extKeys₁ extKeys₂ limits ffi hw
+    (fun pol hpol => by
+      obtain ⟨hqs, hpsyms⟩ := hpols pol hpol
+      exact ⟨fun q hq =>
+        (resolveTrustedOrigins_prefix_eq L .authorizer q.scopes authorizerScopes
+          extKeys₁ extKeys₂ (.inl rfl) hext hextKeys (hqs q hq) hauthScopes).1, hpsyms⟩)
+    hffi hpol2
 
 /-- Full `AuthorizesScoped` invariance under `SymbolTableExtendsFull` and `ExtKeysExtendsPrefix L`
     for prefix-origin, symbol-closed programs whose `.publicKey` scopes do not match suffix keys. -/
@@ -2551,28 +2543,445 @@ theorem authorizesScoped_prefix_symbolTable_eq (L : Nat) {st₁ st₂ : SymbolTa
       PolicySymsOk st₁ pol)
     (hffi : FfiSymsOk st₁ ffi) :
     AuthorizesScoped w rules checks policies st₂ authorizerScopes extKeys₂ limits ffi idx →
-    AuthorizesScoped w rules checks policies st₁ authorizerScopes extKeys₁ limits ffi idx := by
-  rintro ⟨w1, w2, w3, hrun, hchk, hpol⟩
-  obtain ⟨hrun1, hw1⟩ := runRules_prefix_symbolTable_ok L hext w rules extKeys₁ extKeys₂ hextKeys limits ffi hw hrules hffi hrun
-  have hchk1 := evalChecks_prefix_symbolTable_ok L hext w1 checks extKeys₁ extKeys₂ hextKeys limits ffi hw1 hchecks hffi hchk
-  have hw2 : WorldSymsOk st₁ w2 := by
-    have hfeq : w2.facts = w1.facts := by
-      unfold World.evalChecks at hchk1
-      rw [← Array.foldlM_toList] at hchk1
-      exact list_foldlM_except_unary _
-        (fun a b : World × Array (Origin × Nat) => b.1.facts = a.1.facts) (fun _ => True)
-        (fun _ _ => rfl) (fun _ _ _ h1 h2 => h2.trans h1) (fun _ _ _ => trivial)
-        checks.toList
-        (fun sc _ acc out _ hstep => by
-          simp only [Bind.bind, Except.bind] at hstep
-          cases hc : acc.1.evalCheck sc st₁ extKeys₁ limits ffi with
-          | error _ => rw [hc] at hstep; cases hstep
-          | ok res =>
-              rw [hc] at hstep; cases hstep
-              exact evalCheck_facts_eq acc.1 res.1 sc st₁ extKeys₁ limits ffi res.2 hc)
-        (w1, #[]) (w2, #[]) trivial hchk1
-    exact fun tf htf => hw1 tf (hfeq ▸ htf)
-  have hpol1 := evalPolicies_prefix_symbolTable_ok L hext w2 policies authorizerScopes extKeys₁ extKeys₂ hextKeys limits ffi hw2 hauthScopes hpols hffi hpol
-  exact ⟨w1, w2, w3, hrun1, hchk1, hpol1⟩
+    AuthorizesScoped w rules checks policies st₁ authorizerScopes extKeys₁ limits ffi idx :=
+  authorizesScoped_symbolTable_eq_of_resolve hext.1 w rules checks policies authorizerScopes
+    extKeys₁ extKeys₂ limits ffi idx hw
+    (fun sr hsr => by
+      obtain ⟨horig, hrs, hbs, hsyms⟩ := hrules sr hsr
+      exact ⟨(resolveTrustedOrigins_prefix_eq L sr.origin sr.rule.scopes sr.blockScopes
+                extKeys₁ extKeys₂ horig hext hextKeys hrs hbs).1, hsyms⟩)
+    (fun sc hsc => by
+      obtain ⟨horig, hbs, hqs, hcs⟩ := hchecks sc hsc
+      exact ⟨fun q hq =>
+        (resolveTrustedOrigins_prefix_eq L sc.origin q.scopes sc.blockScopes
+          extKeys₁ extKeys₂ horig hext hextKeys (hqs q hq) hbs).1, hcs⟩)
+    (fun pol hpol => by
+      obtain ⟨hqs, hpsyms⟩ := hpols pol hpol
+      exact ⟨fun q hq =>
+        (resolveTrustedOrigins_prefix_eq L .authorizer q.scopes authorizerScopes
+          extKeys₁ extKeys₂ (.inl rfl) hext hextKeys (hqs q hq) hauthScopes).1, hpsyms⟩)
+    hffi
+
+/-! ### 7. Convergence, Canonicalization, Validation, & Symbol-Closure Invariants -/
+
+private theorem rule_validate_head_ok {r : Rule} (hr : r.validate = .ok ()) :
+    r.head.validate = .ok () := by
+  unfold Rule.validate at hr
+  simp only [Bind.bind, Except.bind] at hr
+  cases hh : r.head.validate with
+  | error _ => rw [hh] at hr; cases hr
+  | ok u => cases u; rfl
+
+private theorem instantiateHead_pred_name {head : Predicate} {bindings : Bindings} {f : Fact}
+    (hi : instantiateHead head bindings = .ok f) : f.predicate.name = head.name := by
+  unfold instantiateHead at hi
+  simp only [Bind.bind, Except.bind] at hi
+  split at hi
+  · cases hi
+  · cases hi; rfl
+
+private theorem foldBodyMatches_inv {α : Type}
+    (cands : List (Predicate × List TaggedFact))
+    (BP : Bindings → Prop) (OP : Array Origin → Prop) (AP : α → Prop)
+    (onMatch : Bindings → Array Origin → α → WorldM (MatchControl α))
+    (hcands : ∀ p ∈ cands, ∀ tf ∈ p.2,
+      ∀ b o, BP b → OP o →
+        (∀ b', unifyPredicate p.1 tf.fact.predicate b = some b' → BP b') ∧
+        OP (unionOrigins o tf.origins))
+    (hon : ∀ b o a s res s', BP b → OP o → AP a →
+      (onMatch b o a).run.run s = (.ok res, s') → AP (matchCtrlVal res)) :
+    ∀ (b : Bindings) (o : Array Origin) (maxSteps : Option UInt64) (acc : α) (s : UInt64)
+      (res : MatchControl α) (s' : UInt64),
+      BP b → OP o → AP acc →
+      (foldBodyMatches cands b o maxSteps acc onMatch).run.run s = (.ok res, s') →
+      AP (matchCtrlVal res) := by
+  induction cands with
+  | nil =>
+      intro b o _ acc s res s' hb ho ha h
+      unfold foldBodyMatches at h
+      exact hon b o acc s res s' hb ho ha h
+  | cons p rest ih =>
+      rcases p with ⟨pred, predCands⟩
+      intro b o maxSteps acc s res s' hb ho ha h
+      have hpCands := hcands (pred, predCands) (List.mem_cons_self ..)
+      have hrestCands : ∀ q ∈ rest, ∀ tf ∈ q.2,
+          ∀ b0 o0, BP b0 → OP o0 →
+            (∀ b', unifyPredicate q.1 tf.fact.predicate b0 = some b' → BP b') ∧
+            OP (unionOrigins o0 tf.origins) :=
+        fun q hq => hcands q (List.mem_cons_of_mem _ hq)
+      unfold foldBodyMatches at h
+      suffices htry : ∀ (cs : List TaggedFact) (cur : α) (sc : UInt64) (out : MatchControl α) (sOut : UInt64),
+          (∀ tf ∈ cs, ∀ b0 o0, BP b0 → OP o0 →
+            (∀ b', unifyPredicate pred tf.fact.predicate b0 = some b' → BP b') ∧
+            OP (unionOrigins o0 tf.origins)) →
+          AP cur →
+          (foldBodyMatches.tryCands b o maxSteps onMatch pred rest cs cur).run.run sc = (.ok out, sOut) →
+          AP (matchCtrlVal out) from
+        htry predCands acc s res s' hpCands ha h
+      intro cs; induction cs with
+      | nil =>
+          intro cur sc out sOut _ hcur hstep
+          unfold foldBodyMatches.tryCands at hstep
+          rw [esM_pure_run] at hstep
+          have h1 := Except.ok.inj (Prod.mk.inj hstep).1; subst h1; exact hcur
+      | cons tf more iht =>
+          intro cur sc out sOut hcs hcur hstep
+          unfold foldBodyMatches.tryCands at hstep
+          rw [esM_bind_run] at hstep
+          cases htick : (tickWorldStep maxSteps).run.run sc with
+          | mk rt s1 =>
+              rw [htick] at hstep; dsimp only at hstep
+              cases rt with
+              | error _ => cases hstep
+              | ok _ =>
+                  dsimp only at hstep
+                  cases hu : unifyPredicate pred tf.fact.predicate b with
+                  | none =>
+                      rw [hu] at hstep; dsimp only at hstep
+                      exact iht cur s1 out sOut (fun x hx => hcs x (List.mem_cons_of_mem _ hx)) hcur hstep
+                  | some b' =>
+                      rw [hu] at hstep; dsimp only at hstep
+                      have ⟨hb'fn, ho'⟩ := hcs tf (List.mem_cons_self ..) b o hb ho
+                      rw [esM_bind_run] at hstep
+                      cases hf : (foldBodyMatches rest b' (unionOrigins o tf.origins)
+                          maxSteps cur onMatch).run.run s1 with
+                      | mk rf s2 =>
+                          rw [hf] at hstep
+                          cases rf with
+                          | error _ => cases hstep
+                          | ok ctrl =>
+                              dsimp only at hstep
+                              have hok := ih hrestCands b' (unionOrigins o tf.origins)
+                                maxSteps cur s1 ctrl s2 (hb'fn b' hu) ho' hcur hf
+                              cases ctrl with
+                              | stop final =>
+                                  dsimp only at hstep
+                                  rw [esM_pure_run] at hstep
+                                  have h1 := Except.ok.inj (Prod.mk.inj hstep).1; subst h1; exact hok
+                              | cont next =>
+                                  dsimp only at hstep
+                                  exact iht next s2 out sOut
+                                    (fun x hx => hcs x (List.mem_cons_of_mem _ hx)) hok hstep
+
+private theorem runSingleRule_inv (w : World) (sr : ScopedRule) (trusted : TrustedOrigins)
+    (st : SymbolTable) (limits : RunLimits) (ffi : FfiTable)
+    (BP : Bindings → Prop) (OP : Array Origin → Prop) (FP : TaggedFact → Prop)
+    (hcands : ∀ p ∈ computeCandidates w.facts sr.rule.body trusted, ∀ tf ∈ p.2,
+      ∀ b o, BP b → OP o →
+        (∀ b', unifyPredicate p.1 tf.fact.predicate b = some b' → BP b') ∧
+        OP (unionOrigins o tf.origins))
+    (hb0 : BP #[]) (ho0 : OP #[])
+    (hderive : ∀ b o f, BP b → OP o → instantiateHead sr.rule.head b = .ok f →
+      FP { origins := insertOrigin sr.origin o, fact := f })
+    (pending out : Array TaggedFact) (s s' : UInt64)
+    (hp : ∀ tf ∈ pending.toList, FP tf)
+    (hrun : (w.runSingleRule sr trusted st limits ffi pending).run.run s = (.ok out, s')) :
+    ∀ tf ∈ out.toList, FP tf := by
+  unfold World.runSingleRule at hrun
+  dsimp only at hrun
+  rw [esM_bind_run] at hrun
+  split at hrun
+  · rename_i ctrl s1 hf
+    have hctrl := foldBodyMatches_inv (computeCandidates w.facts sr.rule.body trusted)
+      BP OP (fun acc => ∀ tf ∈ acc.toList, FP tf) _ hcands
+      (fun b o a sc res sc' hb ho ha h => by
+        rw [esM_bind_run] at h
+        cases hev : (evalRuleExpressions sr.rule.expressions.toList b st ffi limits.maxSteps).run.run sc with
+        | mk rev s2 =>
+            rw [hev] at h
+            cases rev with
+            | error _ => cases h
+            | ok ok =>
+                cases ok
+                · simp only [Bool.not_false, ↓reduceIte, esM_pure_run] at h
+                  have h1 := Except.ok.inj (Prod.mk.inj h).1; subst h1; exact ha
+                · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+                  cases hi : instantiateHead sr.rule.head b with
+                  | error _ => rw [hi] at h; dsimp only at h; rw [esM_throw_bind] at h; cases h
+                  | ok headFact =>
+                      rw [hi] at h; dsimp only at h; rw [esM_pure_bind] at h
+                      split at h
+                      · rw [esM_pure_run] at h
+                        have h1 := Except.ok.inj (Prod.mk.inj h).1; subst h1; exact ha
+                      · split at h
+                        · rw [esM_throw_run] at h; cases h
+                        · rw [esM_pure_run] at h
+                          have h1 := Except.ok.inj (Prod.mk.inj h).1; subst h1
+                          intro tf htf
+                          dsimp only [matchCtrlVal] at htf
+                          rw [Array.toList_push, List.mem_append, List.mem_singleton] at htf
+                          exact htf.elim (ha tf) (fun heq => heq ▸ hderive b o headFact hb ho hi))
+      #[] #[] limits.maxSteps pending s ctrl s1 hb0 ho0 hp hf
+    cases ctrl <;> (rw [esM_pure_run] at hrun; cases hrun; exact hctrl)
+  · cases hrun
+
+private theorem foldlM_runSingleRule_inv (cur : World) (st : SymbolTable)
+    (limits : RunLimits) (ffi : FfiTable) (FP : TaggedFact → Prop)
+    (l : List (ScopedRule × TrustedOrigins)) (pend out : Array TaggedFact) (s s' : UInt64)
+    (hl : ∀ p ∈ l, ∀ a sc a' sc', (∀ tf ∈ a.toList, FP tf) →
+      (cur.runSingleRule p.1 p.2 st limits ffi a).run.run sc = (.ok a', sc') →
+      ∀ tf ∈ a'.toList, FP tf)
+    (hp : ∀ tf ∈ pend.toList, FP tf)
+    (h : (l.foldlM (init := pend) fun a (sr, tr) => cur.runSingleRule sr tr st limits ffi a).run.run s = (.ok out, s')) :
+    ∀ tf ∈ out.toList, FP tf := by
+  induction l generalizing pend s with
+  | nil =>
+      simp only [List.foldlM_nil, esM_pure_run] at h
+      have h1 := Except.ok.inj (Prod.mk.inj h).1; subst h1; exact hp
+  | cons p rest ih =>
+      simp only [List.foldlM_cons, esM_bind_run] at h
+      cases h1 : (cur.runSingleRule p.1 p.2 st limits ffi pend).run.run s with
+      | mk r s1 =>
+          rw [h1] at h
+          cases r with
+          | error _ => cases h
+          | ok mid =>
+              exact ih mid s1 (fun q hq => hl q (List.mem_cons_of_mem _ hq))
+                (hl p (List.mem_cons_self ..) pend s mid s1 hp h1) h
+
+private theorem runSingleRule_canonical (cur : World) (sr : ScopedRule) (trusted : TrustedOrigins)
+    (st : SymbolTable) (limits : RunLimits) (ffi : FfiTable)
+    (pend out : Array TaggedFact) (s s' : UInt64)
+    (hp : ∀ tf ∈ pend.toList, World.canonicalizeTaggedFact tf = tf ∧ tf.origins.isEmpty = false)
+    (h : (cur.runSingleRule sr trusted st limits ffi pend).run.run s = (.ok out, s')) :
+    ∀ tf ∈ out.toList, World.canonicalizeTaggedFact tf = tf ∧ tf.origins.isEmpty = false :=
+  runSingleRule_inv cur sr trusted st limits ffi
+    (fun _ => True)
+    (fun o => o.toList.Pairwise (fun a b => compareOrigin a b = .lt))
+    (fun tf => World.canonicalizeTaggedFact tf = tf ∧ tf.origins.isEmpty = false)
+    (fun _ _ tf _ _ _ _ _ => ⟨fun _ _ => trivial, unionOrigins_sorted _ _⟩)
+    trivial (by simp)
+    (fun b o f _ ho hi => by
+      constructor
+      · unfold World.canonicalizeTaggedFact
+        dsimp only
+        rw [canonicalizeOrigins_eq_self_of_sorted (insertOrigin_sorted sr.origin ho),
+            instantiateHead_canonical sr.rule.head b f hi]
+      · dsimp only
+        apply Bool.eq_false_iff.mpr
+        intro hsz
+        rw [Array.isEmpty_iff_size_eq_zero] at hsz
+        have hmem := mem_insertOrigin_self sr.origin o
+        have hlen : (insertOrigin sr.origin o).toList.length = 0 := by simpa using hsz
+        rw [List.eq_nil_of_length_eq_zero hlen] at hmem
+        cases hmem)
+    pend out s s' hp h
+
+private theorem runSingleRule_derived_ok (hmap : MapValidateNodup) (numBlocks : Nat)
+    (cur : World) (sr : ScopedRule) (trusted : TrustedOrigins)
+    (st : SymbolTable) (limits : RunLimits) (ffi : FfiTable)
+    (hcur : ∀ tf ∈ cur.facts.toList,
+      tf.fact.validate = .ok () ∧
+      (∀ k, .block k ∈ tf.origins.toList → k < numBlocks) ∧
+      SymOk st tf.fact.predicate.name ∧
+      FactSymsOk st tf.fact)
+    (hsr_val : sr.rule.validate = .ok ())
+    (hsr_orig : ∀ k, sr.origin = .block k → k < numBlocks)
+    (hsr_pred : SymOk st sr.rule.head.name)
+    (hsr_syms : RuleSymsOk st sr.rule)
+    (pend out : Array TaggedFact) (s s' : UInt64)
+    (hp : ∀ tf ∈ pend.toList,
+      tf.fact.validate = .ok () ∧
+      (∀ k, .block k ∈ tf.origins.toList → k < numBlocks) ∧
+      SymOk st tf.fact.predicate.name ∧
+      FactSymsOk st tf.fact)
+    (h : (cur.runSingleRule sr trusted st limits ffi pend).run.run s = (.ok out, s')) :
+    ∀ tf ∈ out.toList,
+      tf.fact.validate = .ok () ∧
+      (∀ k, .block k ∈ tf.origins.toList → k < numBlocks) ∧
+      SymOk st tf.fact.predicate.name ∧
+      FactSymsOk st tf.fact :=
+  runSingleRule_inv cur sr trusted st limits ffi
+    (fun b => ∀ p ∈ b.toList, p.2.isConstant = true ∧ Term.validate p.2 = .ok () ∧ TermSymsOk st p.2)
+    (fun o => ∀ k, .block k ∈ o.toList → k < numBlocks)
+    (fun tf =>
+      tf.fact.validate = .ok () ∧
+      (∀ k, .block k ∈ tf.origins.toList → k < numBlocks) ∧
+      SymOk st tf.fact.predicate.name ∧
+      FactSymsOk st tf.fact)
+    (fun p hp' tf htf b o hb ho => by
+      have htf_cur : tf ∈ cur.facts.toList := by
+        unfold computeCandidates at hp'; rw [List.mem_map] at hp'
+        rcases hp' with ⟨_, _, rfl⟩; exact (List.mem_filter.mp htf).1
+      obtain ⟨hval, horig, _, hsyms⟩ := hcur tf htf_cur
+      constructor
+      · intro b' hu
+        have hv' := unifyPredicate_valid p.1 tf.fact.predicate b b'
+          ((fact_validate_iff tf.fact).mp hval) (fun x hx => ⟨(hb x hx).1, (hb x hx).2.1⟩) hu
+        have hs' := unifyPredicate_symsOk st p.1 tf.fact.predicate b b' hsyms (fun x hx => (hb x hx).2.2) hu
+        exact fun x hx => ⟨(hv' x hx).1, (hv' x hx).2, hs' x hx⟩
+      · intro k hk
+        exact ((mem_unionOrigins_iff (.block k) o tf.origins).mp hk).elim (ho k) (horig k))
+    (by simp) (by simp)
+    (fun b o f hb ho hi =>
+      ⟨instantiateHead_validate hmap sr.rule.head b f (rule_validate_head_ok hsr_val)
+          (fun x hx => ⟨(hb x hx).1, (hb x hx).2.1⟩) hi,
+       fun k hk =>
+          ((mem_insertOrigin_iff sr.origin (.block k) o).mp hk).elim
+            (fun heq => hsr_orig k heq.symm) (ho k),
+       by rw [instantiateHead_pred_name hi]; exact hsr_pred,
+       instantiateHead_symsOk st sr.rule.head b f hsr_syms.1 (fun x hx => (hb x hx).2.2) hi⟩)
+    pend out s s' hp h
+
+/-- Convergence, monotonicity, canonicalization, origin non-emptiness, AST-validity, origin-bound,
+    and symbol-closure invariants for `World.runRules`. -/
+theorem runRules_convergence_props (w0 w1 : World) (rules : Array ScopedRule)
+    (st : SymbolTable) (extKeys : Array (Option PublicKey))
+    (limits : RunLimits) (ffi : FfiTable)
+    (hrun : w0.runRules rules st extKeys limits ffi = .ok w1) :
+    (w1.iterations > 0 ∨ (rules.isEmpty = true ∧ w1 = w0 ∧ w1.facts.size ≤ limits.maxFacts.toNat)) ∧
+    (∀ tf ∈ w0.facts.toList, tf ∈ w1.facts.toList) ∧
+    (∀ tf ∈ w1.facts.toList, tf ∉ w0.facts.toList →
+      World.canonicalizeTaggedFact tf = tf ∧
+      tf.origins.isEmpty = false) ∧
+    (MapValidateNodup → ∀ (numBlocks : Nat),
+      (∀ tf ∈ w0.facts.toList,
+        tf.fact.validate = .ok () ∧
+        (∀ k, .block k ∈ tf.origins.toList → k < numBlocks) ∧
+        SymOk st tf.fact.predicate.name ∧
+        FactSymsOk st tf.fact) →
+      (∀ sr ∈ rules.toList,
+        sr.rule.validate = .ok () ∧
+        (∀ k, sr.origin = .block k → k < numBlocks) ∧
+        SymOk st sr.rule.head.name ∧
+        RuleSymsOk st sr.rule) →
+      ∀ tf ∈ w1.facts.toList,
+        tf.fact.validate = .ok () ∧
+        (∀ k, .block k ∈ tf.origins.toList → k < numBlocks) ∧
+        SymOk st tf.fact.predicate.name ∧
+        FactSymsOk st tf.fact) := by
+  unfold World.runRules at hrun
+  by_cases hmax : w0.facts.size > limits.maxFacts.toNat
+  · simp [hmax, throw, throwThe, MonadExceptOf.throw, Bind.bind, Except.bind] at hrun
+  · simp only [hmax, ↓reduceIte] at hrun
+    by_cases hempty : rules.isEmpty
+    · simp only [hempty, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hrun
+      subst hrun
+      exact ⟨.inr ⟨hempty, rfl, Nat.le_of_not_lt hmax⟩, fun _ h => h,
+             fun _ h1 h0 => absurd h1 h0, fun _ _ hbase _ => hbase⟩
+    · simp only [hempty, Bool.false_eq_true, ↓reduceIte] at hrun
+      let rr := rules.map fun sr =>
+        (sr, resolveTrustedOrigins sr.origin sr.rule.scopes sr.blockScopes st.publicKeys extKeys)
+      have hiter_ok : ∀ (fuel : Nat) (cur : World),
+          cur.iterations.toNat + fuel = limits.maxIterations.toNat →
+          (∀ tf ∈ w0.facts.toList, tf ∈ cur.facts.toList) →
+          (∀ tf ∈ cur.facts.toList, tf ∈ w0.facts.toList ∨
+            (World.canonicalizeTaggedFact tf = tf ∧ tf.origins.isEmpty = false)) →
+          World.runRules.iterate st limits ffi rr fuel cur = .ok w1 →
+          w1.iterations > 0 ∧
+          (∀ tf ∈ w0.facts.toList, tf ∈ w1.facts.toList) ∧
+          (∀ tf ∈ w1.facts.toList, tf ∉ w0.facts.toList →
+            World.canonicalizeTaggedFact tf = tf ∧ tf.origins.isEmpty = false) ∧
+          (MapValidateNodup → ∀ (numBlocks : Nat),
+            (∀ tf ∈ cur.facts.toList,
+              tf.fact.validate = .ok () ∧
+              (∀ k, .block k ∈ tf.origins.toList → k < numBlocks) ∧
+              SymOk st tf.fact.predicate.name ∧
+              FactSymsOk st tf.fact) →
+            (∀ sr ∈ rules.toList,
+              sr.rule.validate = .ok () ∧
+              (∀ k, sr.origin = .block k → k < numBlocks) ∧
+              SymOk st sr.rule.head.name ∧
+              RuleSymsOk st sr.rule) →
+            ∀ tf ∈ w1.facts.toList,
+              tf.fact.validate = .ok () ∧
+              (∀ k, .block k ∈ tf.origins.toList → k < numBlocks) ∧
+              SymOk st tf.fact.predicate.name ∧
+              FactSymsOk st tf.fact) := by
+        intro fuel
+        induction fuel with
+        | zero => intro cur _ _ _ h; simp [World.runRules.iterate] at h
+        | succ fuel' ih =>
+            intro cur hbudget hsub hcan h
+            rw [World.runRules.iterate.eq_2] at h
+            dsimp only at h
+            rw [← Array.foldlM_toList] at h
+            cases hf : (rr.toList.foldlM (init := #[]) fun a (sr, tr) =>
+                cur.runSingleRule sr tr st limits ffi a).run.run cur.steps with
+            | mk rf sf =>
+                rw [hf] at h
+                cases rf with
+                | error _ => cases h
+                | ok newFacts =>
+                    have hnew_can := foldlM_runSingleRule_inv cur st limits ffi
+                      (fun tf => World.canonicalizeTaggedFact tf = tf ∧ tf.origins.isEmpty = false)
+                      rr.toList #[] newFacts cur.steps sf
+                      (fun p _ a sc a' sc' ha hstep =>
+                        runSingleRule_canonical cur p.1 p.2 st limits ffi a a' sc sc' ha hstep)
+                      (by simp) hf
+                    have hnext_toNat : (cur.iterations + 1).toNat = cur.iterations.toNat + 1 := by
+                      have hlt : cur.iterations.toNat + 1 < UInt64.size :=
+                        Nat.lt_of_le_of_lt (by omega) limits.maxIterations.toNat_lt
+                      rw [UInt64.toNat_add, show (1 : UInt64).toNat = 1 from rfl,
+                          Nat.mod_eq_of_lt hlt]
+                    have hnext_pos : cur.iterations + 1 > 0 := by
+                      change 0 < cur.iterations + 1
+                      rw [UInt64.lt_iff_toNat_lt, show (0 : UInt64).toNat = 0 from rfl, hnext_toNat]
+                      omega
+                    have hnext_sub : ∀ tf ∈ w0.facts.toList, tf ∈ (cur.facts ++ newFacts).toList := by
+                      intro tf htf; rw [Array.toList_append, List.mem_append]; exact .inl (hsub tf htf)
+                    have hnext_can : ∀ tf ∈ (cur.facts ++ newFacts).toList, tf ∈ w0.facts.toList ∨
+                        (World.canonicalizeTaggedFact tf = tf ∧ tf.origins.isEmpty = false) := by
+                      intro tf htf; rw [Array.toList_append, List.mem_append] at htf
+                      exact htf.elim (hcan tf) (fun hn => .inr (hnew_can tf hn))
+                    have hnext_ok : ∀ (hmap : MapValidateNodup) (numBlocks : Nat),
+                        (∀ tf ∈ cur.facts.toList,
+                          tf.fact.validate = .ok () ∧
+                          (∀ k, .block k ∈ tf.origins.toList → k < numBlocks) ∧
+                          SymOk st tf.fact.predicate.name ∧
+                          FactSymsOk st tf.fact) →
+                        (∀ sr ∈ rules.toList,
+                          sr.rule.validate = .ok () ∧
+                          (∀ k, sr.origin = .block k → k < numBlocks) ∧
+                          SymOk st sr.rule.head.name ∧
+                          RuleSymsOk st sr.rule) →
+                        ∀ tf ∈ (cur.facts ++ newFacts).toList,
+                          tf.fact.validate = .ok () ∧
+                          (∀ k, .block k ∈ tf.origins.toList → k < numBlocks) ∧
+                          SymOk st tf.fact.predicate.name ∧
+                          FactSymsOk st tf.fact := by
+                      intro hmap numBlocks hcur_ok hrules_ok tf htf
+                      have hnew_ok := foldlM_runSingleRule_inv cur st limits ffi
+                        (fun t =>
+                          t.fact.validate = .ok () ∧
+                          (∀ k, .block k ∈ t.origins.toList → k < numBlocks) ∧
+                          SymOk st t.fact.predicate.name ∧
+                          FactSymsOk st t.fact)
+                        rr.toList #[] newFacts cur.steps sf
+                        (fun p hp a sc a' sc' ha hstep => by
+                          simp only [rr, Array.toList_map, List.mem_map] at hp
+                          rcases hp with ⟨sr, hsr, rfl⟩
+                          obtain ⟨hval, horig, hpred, hsyms⟩ := hrules_ok sr hsr
+                          exact runSingleRule_derived_ok hmap numBlocks cur sr _ st limits ffi
+                            hcur_ok hval horig hpred hsyms a a' sc sc' ha hstep)
+                        (by simp) hf
+                      rw [Array.toList_append, List.mem_append] at htf
+                      exact htf.elim (hcur_ok tf) (hnew_ok tf)
+                    dsimp only at h
+                    by_cases hne : newFacts.isEmpty = true
+                    · simp only [hne, ↓reduceIte, Except.ok.injEq] at h
+                      subst h
+                      exact ⟨hnext_pos, hnext_sub,
+                             fun tf htf hnot => (hnext_can tf htf).resolve_left hnot,
+                             hnext_ok⟩
+                    · simp only [hne] at h
+                      have ⟨hp1, hp2, hp3, hp4⟩ := ih
+                        { facts := cur.facts ++ newFacts, iterations := cur.iterations + 1, steps := sf }
+                        (by dsimp only; omega) hnext_sub hnext_can h
+                      exact ⟨hp1, hp2, hp3, fun hmap numBlocks hcur_ok hrules_ok =>
+                        hp4 hmap numBlocks (hnext_ok hmap numBlocks hcur_ok hrules_ok) hrules_ok⟩
+      by_cases hge : w0.iterations >= limits.maxIterations
+      · simp [hge, World.runRules.iterate] at hrun
+      · have hle : w0.iterations ≤ limits.maxIterations :=
+          Nat.le_of_lt (Nat.lt_of_not_ge fun hge' => hge (UInt64.le_iff_toNat_le.mpr hge'))
+        have hbudget : w0.iterations.toNat + (limits.maxIterations - w0.iterations).toNat =
+            limits.maxIterations.toNat := by
+          rw [UInt64.toNat_sub_of_le _ _ hle]
+          have hle' : w0.iterations.toNat ≤ limits.maxIterations.toNat := UInt64.le_iff_toNat_le.mp hle
+          omega
+        simp only [hge, ↓reduceIte] at hrun
+        obtain ⟨hp1, hp2, hp3, hp4⟩ := hiter_ok (limits.maxIterations - w0.iterations).toNat w0
+          hbudget (fun _ h => h) (fun _ h => .inl h) hrun
+        exact ⟨.inl hp1, hp2, hp3, hp4⟩
 
 end BiscuitProofs.Datalog
