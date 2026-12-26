@@ -17,11 +17,16 @@ Composes all formal proof layers directly over `Biscuit.parseToken → Authorize
 3. **End-to-End Authorization Monotonicity & Non-Escalation**:
    `biscuit_end_to_end_attenuation_monotonicity`.
 4. **Composed End-to-End Authorization Unforgeability**:
-   `biscuit_end_to_end_authorization_unforgeable` — genuinely composes Protobuf decoding
-   (`CodecSoundness`), v0/v1 payload domain separation & unconditional block-0 injectivity
-   (`PayloadInjectivity`), `VCVio` EUF-CMA chain unforgeability (`ChainSecurity`),
-   multi-block Datalog attenuation monotonicity (`Monotonicity`), and `SymbolTable` extension
-   invariance (`SymbolInvariance`) into a single security bound over serialized wire bytes.
+   `biscuit_end_to_end_authorization_unforgeable`, the `NoSublist`-free heterogeneous +
+   `K`-issuer master theorems (`biscuit_het_prefix_end_to_end_authorization_unforgeable`,
+   `biscuit_het_adaptive_root_mint_multi_tp_end_to_end_unforgeable`,
+   `biscuit_het_unified_multiblock_multi_tp_end_to_end_unforgeable`, and their `K = 0`
+   unconditional corollaries), and the updated homogeneous corollaries — genuinely composing
+   Protobuf decoding (`CodecSoundness`), v0/v1 payload domain separation & two-sided
+   no-leading-zero-extension injectivity (`PayloadInjectivity`), `VCVio` EUF-CMA chain
+   unforgeability (`ChainSecurity` / `MultiBlockSecurity`), multi-block Datalog attenuation
+   monotonicity (`Monotonicity`), and `SymbolTable` extension invariance (`SymbolInvariance`)
+   into security bounds over serialized wire bytes.
 -/
 
 namespace BiscuitProofs
@@ -2259,11 +2264,233 @@ noncomputable def rawBytesPrefixAuthEscalationAdvantage (S : DeterministicSuite 
   ProbCompRuntime.probComp.evalDist
     (rawBytesPrefixAuthEscalationExperiment S alg L prefixDatas auth0 allowSealed decodeLimits adv) {true}
 
+private lemma sampleKeyVec_mem_support_e2e (samp : ProbComp (ByteArray × ByteArray)) :
+    ∀ (n : ℕ) {keys : Fin n → ByteArray × ByteArray},
+      keys ∈ support (sampleKeyVec n samp) → ∀ j : Fin n, keys j ∈ support samp
+  | 0, _, _, j => j.elim0
+  | n + 1, _, hsupp, j => by
+      simp only [sampleKeyVec, mem_support_bind_iff, support_pure, Set.mem_singleton_iff] at hsupp
+      rcases hsupp with ⟨x, hx, f, hf, rfl⟩
+      refine Fin.cases ?_ ?_ j
+      · simpa using hx
+      · intro j'; simpa using sampleKeyVec_mem_support_e2e samp n hf j'
+
+private lemma buildChainPrefix_spec_e2e (S : DeterministicSuite unifSpec) (alg : Algorithm) (L : ℕ)
+    (blockDatas : Fin (L + 1) → ByteArray) (keys : Fin (L + 2) → ByteArray × ByteArray) :
+    ∀ (m : ℕ) (hm : m ≤ L) {tok : RawToken} {pairs : Fin (m + 1) → ByteArray × Signature},
+      (tok, pairs) ∈ support (buildChainPrefix S alg L blockDatas keys m hm) →
+      tok.lastBlock.signature = (pairs ⟨m, by omega⟩).2 ∧
+      (pairs ⟨0, by omega⟩).1 =
+        Payload.blockPayloadV1 (blockDatas ⟨0, by omega⟩) ⟨alg, (keys ⟨1, by omega⟩).1⟩ none none ∧
+      (∀ (j : ℕ) (hj : j + 1 ≤ m),
+        (pairs ⟨j + 1, by omega⟩).1 =
+          Payload.blockPayloadV1 (blockDatas ⟨j + 1, by omega⟩)
+            ⟨alg, (keys ⟨j + 2, by omega⟩).1⟩ (some (pairs ⟨j, by omega⟩).2) none) ∧
+      (∀ j : Fin (m + 1),
+        (pairs j).2 ∈ support ((S.algOf alg).sign (keys ⟨j.val, by omega⟩).1
+          (keys ⟨j.val, by omega⟩).2 (pairs j).1))
+  | 0, hm, tok, pairs, hsupp => by
+      simp only [buildChainPrefix, mem_support_bind_iff, support_pure, Set.mem_singleton_iff] at hsupp
+      rcases hsupp with ⟨sig, hsig, heq⟩
+      cases heq
+      refine ⟨rfl, rfl, fun j hj => by omega, fun j => ?_⟩
+      have hj0 : j = ⟨0, by omega⟩ := Fin.ext (by omega)
+      subst hj0; exact hsig
+  | m + 1, hm, tok, pairs, hsupp => by
+      simp only [buildChainPrefix, mem_support_bind_iff, support_pure, Set.mem_singleton_iff] at hsupp
+      rcases hsupp with ⟨⟨tok0, pairs0⟩, hbc, sig, hsig, heq⟩
+      cases heq
+      obtain ⟨hlast0, h0, hsucc, hsign⟩ := buildChainPrefix_spec_e2e S alg L blockDatas keys m (by omega) hbc
+      let nextPk : PublicKey := ⟨alg, (keys ⟨m + 2, by omega⟩).1⟩
+      let msg := Payload.blockPayloadV1 (blockDatas ⟨m + 1, by omega⟩) nextPk (some tok0.lastBlock.signature) none
+      let newBlk : SignedBlock := {
+        block := blockDatas ⟨m + 1, by omega⟩, nextKey := nextPk, signature := sig, version := 1
+      }
+      have hlast' : ({ tok0 with
+          blocks := tok0.blocks.push newBlk
+          proof := .nextSecret (keys (Fin.last (L + 1))).2 } : RawToken).lastBlock = newBlk := by
+        rw [lastBlock_eq_blockAt]; simp [blockAt]
+      refine ⟨?_, ?_, ?_, ?_⟩
+      · change ({ tok0 with
+            blocks := tok0.blocks.push newBlk
+            proof := .nextSecret (keys (Fin.last (L + 1))).2 } : RawToken).lastBlock.signature =
+            ((Fin.snoc pairs0 (msg, sig) : Fin (m + 2) → ByteArray × Signature) ⟨m + 1, by omega⟩).2
+        rw [hlast']; simp [Fin.snoc, newBlk]
+      · have hsnoc0 : (Fin.snoc pairs0 (msg, sig) : Fin (m + 2) → ByteArray × Signature) ⟨0, by omega⟩ =
+            pairs0 ⟨0, by omega⟩ := by simp [Fin.snoc]
+        rw [hsnoc0]; exact h0
+      · intro j hj
+        by_cases heq_j : j = m
+        · subst heq_j
+          have h1 : (Fin.snoc pairs0 (msg, sig) : Fin (j + 2) → ByteArray × Signature) ⟨j + 1, by omega⟩ =
+              (msg, sig) := by simp [Fin.snoc]
+          have h2 : (Fin.snoc pairs0 (msg, sig) : Fin (j + 2) → ByteArray × Signature) ⟨j, by omega⟩ =
+              pairs0 ⟨j, by omega⟩ := by simp [Fin.snoc]
+          rw [h1, h2]; dsimp only [msg, nextPk]; rw [hlast0]
+        · have hjlt : j + 1 < m + 1 := by omega
+          have h1 : (Fin.snoc pairs0 (msg, sig) : Fin (m + 2) → ByteArray × Signature) ⟨j + 1, by omega⟩ =
+              pairs0 ⟨j + 1, by omega⟩ := by simp [Fin.snoc, hjlt]
+          have h2 : (Fin.snoc pairs0 (msg, sig) : Fin (m + 2) → ByteArray × Signature) ⟨j, by omega⟩ =
+              pairs0 ⟨j, by omega⟩ := by simp [Fin.snoc, show j < m + 1 by omega]
+          rw [h1, h2]; exact hsucc j (by omega)
+      · intro j
+        refine Fin.lastCases ?_ ?_ j
+        · simp only [Fin.snoc_last]; exact hsig
+        · intro i; simp only [Fin.snoc_castSucc]; exact hsign i
+
+private lemma blockPayload_eq_ok_v1_inv_e2e {v : UInt32} {d d₂ : ByteArray} {pk pk₂ : PublicKey}
+    {ps es ps₂ es₂ : Option Signature}
+    (hproto : d.size = 0 ∨ d.get! 0 ≠ 0)
+    (h : Payload.blockPayload v d pk ps es = .ok (Payload.blockPayloadV1 d₂ pk₂ ps₂ es₂)) :
+    v = 1 ∧ Payload.blockPayloadV1 d pk ps es = Payload.blockPayloadV1 d₂ pk₂ ps₂ es₂ := by
+  unfold Payload.blockPayload at h
+  split at h
+  · cases h
+  · split at h
+    · split at h
+      · cases h
+      · exfalso; exact blockPayloadV0_ne_blockPayloadV1 d d₂ pk pk₂ ps₂ es₂ hproto (Except.ok.inj h)
+    · exact ⟨rfl, Except.ok.inj h⟩
+    · cases h
+
+private lemma blockPayloadAt_eq_of_noForge_e2e
+    (S : DeterministicSuite unifSpec) (alg : Algorithm) (L : ℕ)
+    (keys : Fin (L + 2) → ByteArray × ByteArray)
+    (pairs : Fin (L + 1) → ByteArray × Signature) (tok' : RawToken)
+    (hValid : ChainValid S ⟨alg, (keys ⟨0, by omega⟩).1⟩ tok' true)
+    (k : Fin (L + 1)) (hle : k.val ≤ tok'.blocks.size)
+    (hkey : blockKey ⟨alg, (keys ⟨0, by omega⟩).1⟩ tok' k.val = ⟨alg, (keys k.castSucc).1⟩)
+    (hnoF : chainForgeAt S alg L keys pairs tok' k = false) :
+    blockPayloadAt tok' k.val = .ok (pairs k).1 := by
+  obtain ⟨msg, hmsg, _⟩ := hValid.2.1 k.val hle
+  have hEq : msg = (pairs k).1 := by
+    by_contra hne
+    have htrue : chainForgeAt S alg L keys pairs tok' k = true := by
+      rw [chainForgeAt, decide_eq_true_eq]
+      exact ⟨(verifyChain_ok_iff S _ tok' true).mpr hValid,
+        Or.inl ⟨hle, hkey, msg, hmsg, hne⟩⟩
+    rw [hnoF] at htrue; cases htrue
+  rw [hmsg, hEq]
+
+/-- `NoSublist`-free homogeneous prefix extraction using two-sided no-leading-zero extension
+    on block bytes (derived from `blockPayloadV1_injective_noZeroExt_att_noExt`). -/
+private theorem chain_no_forge_extracts_prefix_uncond
+    (S : DeterministicSuite unifSpec) (alg : Algorithm) (L : ℕ)
+    (blockDatas : Fin (L + 1) → ByteArray)
+    (keys : Fin (L + 2) → ByteArray × ByteArray)
+    (pairs : Fin (L + 1) → ByteArray × Signature)
+    (honestTok : RawToken)
+    (hKeys : keys ∈ support (sampleKeyVec (L + 2) (S.algOf alg).keygen))
+    (hChain : (honestTok, pairs) ∈ support (buildChainPrefix S alg L blockDatas keys L (Nat.le_refl L)))
+    (hSignFromSk : ∀ pk sk, S.publicOfSk alg sk = some pk →
+      ∀ msg σ, σ ∈ support ((S.algOf alg).sign pk sk msg) → S.verifyFn alg pk msg σ = true)
+    (tok' : RawToken)
+    (hver : verifyChain S.toSignatureSuite ⟨alg, (keys ⟨0, by omega⟩).1⟩ tok' true = .ok ())
+    (hproto : ∀ i ≤ tok'.blocks.size, (blockAt tok' i).block.size = 0 ∨ (blockAt tok' i).block.get! 0 ≠ 0)
+    (h₁₂ : ∀ k : Fin (L + 1), 1 ≤ k.val → k.val ≤ tok'.blocks.size →
+      ∀ rest, (blockAt tok' k.val).block.data.toList ≠ (blockDatas k).data.toList ++ 0 :: rest)
+    (h₂₁ : ∀ k : Fin (L + 1), 1 ≤ k.val → k.val ≤ tok'.blocks.size →
+      ∀ rest, (blockDatas k).data.toList ≠ (blockAt tok' k.val).block.data.toList ++ 0 :: rest)
+    (hnoForge : ∀ k : Fin (L + 1), chainForgeAt S alg L keys pairs tok' k = false) :
+    L ≤ tok'.blocks.size ∧
+      ∀ k : Fin (L + 1),
+        (blockAt tok' k.val).block = blockDatas k ∧
+        (blockAt tok' k.val).nextKey = ⟨alg, (keys ⟨k.val + 1, by omega⟩).1⟩ ∧
+        (blockAt tok' k.val).externalSignature = none := by
+  let rootPk : PublicKey := ⟨alg, (keys ⟨0, by omega⟩).1⟩
+  have hValid : ChainValid S rootPk tok' true := (verifyChain_ok_iff S rootPk tok' true).mp hver
+  obtain ⟨_, hPair0, hPairSucc, hPairSign⟩ :=
+    buildChainPrefix_spec_e2e S alg L blockDatas keys L (Nat.le_refl L) hChain
+  have hKeySize : ∀ j : Fin (L + 2), (keys j).1.size = alg.publicKeySize :=
+    fun j => S.keygen_pk_size alg (sampleKeyVec_mem_support_e2e _ _ hKeys j)
+  have hHonestSigValid : ∀ j : Fin (L + 1), validateSignature alg (pairs j).2 = .ok () := by
+    intro j
+    have hkp := sampleKeyVec_mem_support_e2e _ _ hKeys ⟨j.val, by omega⟩
+    have hpub := S.keygen_pk alg _ hkp
+    exact S.verify_sig_valid alg _ _ _ (hSignFromSk _ _ hpub _ _ (hPairSign j))
+  have hInd : ∀ m (hm : m ≤ L),
+      m ≤ tok'.blocks.size ∧
+        ∀ (j : ℕ) (hj : j ≤ m),
+          (blockAt tok' j).block = blockDatas ⟨j, by omega⟩ ∧
+          (blockAt tok' j).nextKey = ⟨alg, (keys ⟨j + 1, by omega⟩).1⟩ ∧
+          (blockAt tok' j).externalSignature = none := by
+    intro m
+    induction m with
+    | zero =>
+        intro hm
+        refine ⟨Nat.zero_le _, fun j hj => ?_⟩
+        have hj0 : j = 0 := Nat.eq_zero_of_le_zero hj
+        subst hj0
+        have hpay := blockPayloadAt_eq_of_noForge_e2e S alg L keys pairs tok' hValid ⟨0, by omega⟩
+          (Nat.zero_le _) rfl (hnoForge ⟨0, by omega⟩)
+        rw [hPair0] at hpay
+        have hExt0 : tok'.authority.externalSignature = none := hValid.1.2
+        have hpay0 : Payload.blockPayload tok'.authority.version tok'.authority.block
+            tok'.authority.nextKey none none =
+            .ok (Payload.blockPayloadV1 (blockDatas ⟨0, by omega⟩) ⟨alg, (keys ⟨1, by omega⟩).1⟩ none none) := by
+          simpa [blockPayloadAt, blockAt, prevSigAt, hExt0] using hpay
+        obtain ⟨_, hv1⟩ := blockPayload_eq_ok_v1_inv_e2e (hproto 0 (Nat.zero_le _)) hpay0
+        obtain ⟨hblk, hnk⟩ := blockPayloadV1_auth_injective hValid.authority_nextKey_size
+          (hKeySize ⟨1, by omega⟩) hv1
+        exact ⟨hblk, hnk, hExt0⟩
+    | succ m ih =>
+        intro hm1
+        obtain ⟨hmSz, hPref⟩ := ih (by omega)
+        have hm1Key : blockKey rootPk tok' (m + 1) = ⟨alg, (keys ⟨m + 1, by omega⟩).1⟩ := by
+          rw [blockKey_succ]; exact (hPref m (Nat.le_refl m)).2.1
+        have hm1Sz : m + 1 ≤ tok'.blocks.size := by
+          by_contra hnot
+          have hszEq : tok'.blocks.size = m := by omega
+          have hlastKey : tok'.lastBlock.nextKey = ⟨alg, (keys ⟨m + 1, by omega⟩).1⟩ := by
+            rw [lastBlock_eq_blockAt, hszEq]; exact (hPref m (Nat.le_refl m)).2.1
+          have htrue : chainForgeAt S alg L keys pairs tok' ⟨m + 1, by omega⟩ = true := by
+            rw [chainForgeAt, decide_eq_true_eq]
+            refine ⟨hver, Or.inr ⟨by simp [hszEq], hlastKey, ?_⟩⟩
+            cases tok'.proof with
+            | nextSecret _ => trivial
+            | finalSignature _ =>
+                rw [hPairSucc m (by omega)]
+                exact sealPayload_ne_blockPayloadV1 _ _ _ _ _ _ _
+                  (by rw [lastBlock_eq_blockAt, hszEq]; exact hproto m hmSz)
+          rw [hnoForge ⟨m + 1, by omega⟩] at htrue; cases htrue
+        have hpay := blockPayloadAt_eq_of_noForge_e2e S alg L keys pairs tok' hValid ⟨m + 1, by omega⟩
+          hm1Sz hm1Key (hnoForge ⟨m + 1, by omega⟩)
+        rw [hPairSucc m (by omega)] at hpay
+        have hpay1 : Payload.blockPayload (blockAt tok' (m + 1)).version (blockAt tok' (m + 1)).block
+            (blockAt tok' (m + 1)).nextKey (some (blockAt tok' m).signature)
+            ((blockAt tok' (m + 1)).externalSignature.map (·.signature)) =
+            .ok (Payload.blockPayloadV1 (blockDatas ⟨m + 1, by omega⟩)
+              ⟨alg, (keys ⟨m + 2, by omega⟩).1⟩ (some (pairs ⟨m, by omega⟩).2) none) := by
+          simpa [blockPayloadAt, prevSigAt_succ] using hpay
+        obtain ⟨_, hv1⟩ := blockPayload_eq_ok_v1_inv_e2e (hproto (m + 1) hm1Sz) hpay1
+        have hBlkKeyAlgM : (blockKey rootPk tok' m).algorithm = alg := by
+          cases m with
+          | zero => rfl
+          | succ m' => rw [blockKey_succ, (hPref m' (by omega)).2.1]
+        have hsig1 : validateSignature alg (blockAt tok' m).signature = .ok () := by
+          have := hValid.signature_valid hmSz; rwa [hBlkKeyAlgM] at this
+        have hsig2 : validateSignature alg (pairs ⟨m, by omega⟩).2 = .ok () :=
+          hHonestSigValid ⟨m, by omega⟩
+        let k1 : Fin (L + 1) := ⟨m + 1, by omega⟩
+        obtain ⟨hblk, hnk, _, hes⟩ := blockPayloadV1_injective_noZeroExt_att_noExt alg
+          (h₁₂ k1 (Nat.succ_pos m) hm1Sz)
+          (h₂₁ k1 (Nat.succ_pos m) hm1Sz)
+          (hValid.nextKey_size hm1Sz)
+          (hKeySize ⟨m + 2, by omega⟩)
+          hsig1 hsig2 hv1
+        have hesNone : (blockAt tok' (m + 1)).externalSignature = none :=
+          Option.map_eq_none_iff.mp hes
+        refine ⟨hm1Sz, fun j hj => ?_⟩
+        by_cases hjeq : j = m + 1
+        · subst hjeq; exact ⟨hblk, hnk, hesNone⟩
+        · exact hPref j (by omega)
+  obtain ⟨hL, hAll⟩ := hInd L (Nat.le_refl L)
+  exact ⟨hL, fun k => hAll k.val (Nat.le_of_lt_succ k.isLt)⟩
+
 /-- **Theorem 1 — Multi-Block Prefix End-to-End Authorization Unforgeability**:
     Generalizes `biscuit_end_to_end_authorization_unforgeable` to any `(L + 1)`-block honest
     first-party prefix `prefixDatas`, allowing arbitrary `trusting authority` and `trusting previous`
-    scopes across `auth0` and blocks `0 .. L` (no `AuthorizerAuthorityScoped`, no `\0ALGORITHM`
-    restriction on block `0`, and no `NoSublist` hypothesis on adversarial blocks or signatures). -/
+    scopes across `auth0` and blocks `0 .. L`, with zero `NoSublist` hypotheses anywhere. -/
 theorem biscuit_prefix_end_to_end_authorization_unforgeable
     (S : DeterministicSuite unifSpec) (alg : Algorithm) (L : ℕ)
     (prefixDatas : Fin (L + 1) → ByteArray) (prefixBlks : List Protobuf.Block)
@@ -2271,8 +2498,6 @@ theorem biscuit_prefix_end_to_end_authorization_unforgeable
     (hLen : prefixBlks.length = L + 1)
     (hdecPref : ∀ k : Fin (L + 1),
       decodeBlock (prefixDatas k) decodeLimits = .ok (prefixBlks[k.val]'(by omega)))
-    (hnoAlg : ∀ k : Fin (L + 1), 1 ≤ k.val →
-      NoSublist (tagPrefixList "ALGORITHM") (prefixDatas k).data.toList)
     (hloadHonest : loadPrefixBlocks auth0 prefixBlks = .ok authHonest)
     (hcap : StepCapOk auth0.limits.maxSteps 0)
     (hres : AuthorizerResolved authHonest)
@@ -2334,12 +2559,16 @@ theorem biscuit_prefix_end_to_end_authorization_unforgeable
       have hproto : ∀ i ≤ tok'.raw.blocks.size,
           (blockAt tok'.raw i).block.size = 0 ∨ (blockAt tok'.raw i).block.get! 0 ≠ 0 :=
         fun i hi => decodeBlock_first_byte_ne_zero _ _ _ (hdecTok i hi)
-      have hnoZeroExt : ∀ k : Fin (L + 1), 1 ≤ k.val → k.val ≤ tok'.raw.blocks.size →
+      have h₁₂ : ∀ k : Fin (L + 1), 1 ≤ k.val → k.val ≤ tok'.raw.blocks.size →
           ∀ rest, (blockAt tok'.raw k.val).block.data.toList ≠ (prefixDatas k).data.toList ++ 0 :: rest :=
         fun k _ hkle rest => decodeBlock_not_append_zero (prefixDatas k) (blockAt tok'.raw k.val).block
           decodeLimits decodeLimits _ _ (hdecPref k) (hdecTok k.val hkle) rest
-      obtain ⟨hlen, hpref⟩ := chain_no_forge_extracts_prefix S alg L prefixDatas keys pairs honestTok
-        hKeys hChain hSignFromSk tok'.raw hverTrue hproto hnoAlg hnoZeroExt hnoForge
+      have h₂₁ : ∀ k : Fin (L + 1), 1 ≤ k.val → k.val ≤ tok'.raw.blocks.size →
+          ∀ rest, (prefixDatas k).data.toList ≠ (blockAt tok'.raw k.val).block.data.toList ++ 0 :: rest :=
+        fun k _ hkle rest => decodeBlock_not_append_zero (blockAt tok'.raw k.val).block (prefixDatas k)
+          decodeLimits decodeLimits _ _ (hdecTok k.val hkle) (hdecPref k) rest
+      obtain ⟨hlen, hpref⟩ := chain_no_forge_extracts_prefix_uncond S alg L prefixDatas keys pairs
+        honestTok hKeys hChain hSignFromSk tok'.raw hverTrue hproto h₁₂ h₂₁ hnoForge
       exact absurd
         (parseToken_same_prefix_implies_honest_allow S rootPk L prefixDatas prefixBlks
           auth0 authHonest allowSealed decodeLimits bytes' tok' auth' idx hLen hdecPref
@@ -2349,7 +2578,739 @@ theorem biscuit_prefix_end_to_end_authorization_unforgeable
 
 end PrefixEndToEnd
 
-/-! ## 7. Adaptive Multi-Token & Third-Party End-to-End Theorems over Raw Wire Bytes -/
+/-! ## 7. Heterogeneous Multi-Issuer (`K`-Authority) End-to-End Theorems (Zero `NoSublist`) -/
+
+section HetMultiIssuerEndToEnd
+
+open scoped Classical
+
+/-- Public keys of `K` heterogeneous third-party external-signature authorities. -/
+def allowedPksOf {K : ℕ} (extAlgs : Fin K → Algorithm) (extPks : Fin K → ByteArray) :
+    List PublicKey :=
+  List.ofFn fun r : Fin K => ⟨extAlgs r, extPks r⟩
+
+/-- No suffix block `m > L` of `raw'` carries a third-party signature under any of the `K`
+    external authorities `(r, extAlgs r, extPks r)` whose `(r, blockData, prevSig)` triple was
+    queried to the multi-issuer third-party oracle. -/
+def noQueriedSuffixMultiExt {K : ℕ} (L : ℕ) (extAlgs : Fin K → Algorithm)
+    (extPks : Fin K → ByteArray)
+    (tpQueried : List (Fin K × ByteArray × Signature)) (raw' : RawToken) : Prop :=
+  ∀ (r : Fin K) m, L < m → m ≤ raw'.blocks.size →
+    ∀ ext ps, (blockAt raw' m).externalSignature = some ext →
+      ext.publicKey = ⟨extAlgs r, extPks r⟩ →
+      prevSigAt raw' m = some ps →
+      (r, (blockAt raw' m).block, ps) ∉ tpQueried
+
+/-- Raw-byte winning condition for heterogeneous `K`-issuer authorization escalation:
+    `bytes'` passes `Biscuit.parseToken → Authorizer.addToken → Authorizer.authorize = .allow idx`
+    without carrying any legally-queried third-party endorsement from any issuer `r : Fin K`
+    on a suffix block `m > L`. -/
+noncomputable def rawBytesHetMultiTpAuthWin {K : ℕ} (S : DeterministicSuite unifSpec)
+    (rootAlg : Algorithm) (extAlgs : Fin K → Algorithm) (L : ℕ)
+    (auth0 : (Fin K → ByteArray) → Authorizer)
+    (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (rootPk : ByteArray) (extPks : Fin K → ByteArray)
+    (tpQueried : List (Fin K × ByteArray × Signature)) (bytes' : ByteArray) : Bool :=
+  decide (∃ (tok' : Token) (auth' : Authorizer) (idx : Nat),
+    Biscuit.parseToken S.toSignatureSuite ⟨rootAlg, rootPk⟩ bytes' allowSealed decodeLimits = .ok tok' ∧
+    (auth0 extPks).addToken tok' = .ok auth' ∧
+    auth'.authorize = .allow idx ∧
+    noQueriedSuffixMultiExt L extAlgs extPks tpQueried tok'.raw)
+
+private lemma rawBytesHetMultiTpAuthWin_zero (S : DeterministicSuite unifSpec)
+    (rootAlg : Algorithm) (L : ℕ) (auth0 : Authorizer)
+    (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (rootPk : ByteArray) (extPks : Fin 0 → ByteArray)
+    (tpQueried : List (Fin 0 × ByteArray × Signature)) (bytes' : ByteArray) :
+    rawBytesHetMultiTpAuthWin S rootAlg finZeroElim L (fun _ => auth0)
+      allowSealed decodeLimits rootPk extPks tpQueried bytes' =
+    rawBytesAuthEscalationWin S rootAlg auth0 allowSealed decodeLimits rootPk bytes' := by
+  unfold rawBytesHetMultiTpAuthWin rawBytesAuthEscalationWin
+  congr 1; exact propext ⟨fun ⟨t, a, i, h1, h2, h3, _⟩ => ⟨t, a, i, h1, h2, h3⟩,
+    fun ⟨t, a, i, h1, h2, h3⟩ => ⟨t, a, i, h1, h2, h3, fun r => r.elim0⟩⟩
+
+/-- Raw-byte adversary given a serialized honest `(L + 1)`-block prefix and `K` heterogeneous
+    third-party external-signature issuer oracles. -/
+structure RawBytesHetPrefixAndMultiTpAdversary (K : ℕ) where
+  main (rootPk honestBytes : ByteArray) (extPks : Fin K → ByteArray) :
+    OracleComp (unifSpec + MultiThirdPartyOracleSpec K) ByteArray
+
+/-- Raw-byte adversary with adaptive access to serialized root-token minting and `K`
+    heterogeneous third-party oracles. -/
+structure RawBytesHetAdaptiveRootAndMultiTpAdversary (K : ℕ) where
+  main (rootPk : ByteArray) (extPks : Fin K → ByteArray) :
+    OracleComp (unifSpec + ((RootMintReq →ₒ Option ByteArray) + MultiThirdPartyOracleSpec K)) ByteArray
+
+/-- Raw-byte adversary with adaptive access to serialized `(L + 1)`-block chain minting and `K`
+    heterogeneous third-party oracles. -/
+structure RawBytesHetAdaptiveChainAndMultiTpAdversary (L K : ℕ) where
+  main (rootPk : ByteArray) (extPks : Fin K → ByteArray) :
+    OracleComp (unifSpec + (((Fin (L + 1) → ByteArray) →ₒ Option ByteArray) +
+      MultiThirdPartyOracleSpec K)) ByteArray
+
+private def liftRawMultiMintImpl (Req : Type) (K : ℕ) :
+    QueryImpl (unifSpec + ((Req →ₒ Option ByteArray) + MultiThirdPartyOracleSpec K))
+      (OracleComp (unifSpec + ((Req →ₒ Option RawToken) + MultiThirdPartyOracleSpec K))) :=
+  let hUnif : QueryImpl unifSpec
+      (OracleComp (unifSpec + ((Req →ₒ Option RawToken) + MultiThirdPartyOracleSpec K))) :=
+    ⟨fun n => (unifSpec + ((Req →ₒ Option RawToken) + MultiThirdPartyOracleSpec K)).query (Sum.inl n)⟩
+  let hMint : QueryImpl (Req →ₒ Option ByteArray)
+      (OracleComp (unifSpec + ((Req →ₒ Option RawToken) + MultiThirdPartyOracleSpec K))) :=
+    ⟨fun req => do
+      let tok? ← (unifSpec + ((Req →ₒ Option RawToken) + MultiThirdPartyOracleSpec K)).query
+        (Sum.inr (Sum.inl req))
+      pure (tok?.map encodeRawToken)⟩
+  let hTp : QueryImpl (MultiThirdPartyOracleSpec K)
+      (OracleComp (unifSpec + ((Req →ₒ Option RawToken) + MultiThirdPartyOracleSpec K))) :=
+    ⟨fun q => (unifSpec + ((Req →ₒ Option RawToken) + MultiThirdPartyOracleSpec K)).query
+      (Sum.inr (Sum.inr q))⟩
+  hUnif + (hMint + hTp)
+
+private def liftMultiTpToChainImpl (L K : ℕ) :
+    QueryImpl (unifSpec + MultiThirdPartyOracleSpec K)
+      (OracleComp (unifSpec + (((Fin (L + 1) → ByteArray) →ₒ Option ByteArray) +
+        MultiThirdPartyOracleSpec K))) :=
+  let hUnif : QueryImpl unifSpec
+      (OracleComp (unifSpec + (((Fin (L + 1) → ByteArray) →ₒ Option ByteArray) +
+        MultiThirdPartyOracleSpec K))) :=
+    ⟨fun n => (unifSpec + (((Fin (L + 1) → ByteArray) →ₒ Option ByteArray) +
+      MultiThirdPartyOracleSpec K)).query (Sum.inl n)⟩
+  let hTp : QueryImpl (MultiThirdPartyOracleSpec K)
+      (OracleComp (unifSpec + (((Fin (L + 1) → ByteArray) →ₒ Option ByteArray) +
+        MultiThirdPartyOracleSpec K))) :=
+    ⟨fun q => (unifSpec + (((Fin (L + 1) → ByteArray) →ₒ Option ByteArray) +
+      MultiThirdPartyOracleSpec K)).query (Sum.inr (Sum.inr q))⟩
+  hUnif + hTp
+
+/-- Lift a raw-byte heterogeneous adaptive root-minting + `K`-issuer adversary to
+    `HetAdaptiveRootAndMultiTpAdversary K`. -/
+def liftRawHetAdaptiveRootAndMultiTpAdv {K : ℕ} (limits : DecodeLimits)
+    (adv : RawBytesHetAdaptiveRootAndMultiTpAdversary K) :
+    HetAdaptiveRootAndMultiTpAdversary K where
+  main rootPk extPks :=
+    (fun bs => decodeRawTokenOrDummy bs limits) <$>
+      simulateQ (liftRawMultiMintImpl RootMintReq K) (adv.main rootPk extPks)
+
+/-- Lift a raw-byte heterogeneous adaptive chain-minting + `K`-issuer adversary to
+    `HetAdaptiveChainAndMultiTpAdversary L K`. -/
+def liftRawHetAdaptiveChainAndMultiTpAdv (L : ℕ) {K : ℕ} (limits : DecodeLimits)
+    (adv : RawBytesHetAdaptiveChainAndMultiTpAdversary L K) :
+    HetAdaptiveChainAndMultiTpAdversary L K where
+  main rootPk extPks :=
+    (fun bs => decodeRawTokenOrDummy bs limits) <$>
+      simulateQ (liftRawMultiMintImpl (Fin (L + 1) → ByteArray) K) (adv.main rootPk extPks)
+
+/-- Lift a raw-byte fixed-prefix + `K`-issuer adversary to a single-query (`Q = 1`)
+    raw-byte adaptive chain-minting + `K`-issuer adversary. -/
+def liftRawHetPrefixToChainAdv (L : ℕ) {K : ℕ}
+    (prefixDatas : Fin (L + 1) → ByteArray)
+    (adv : RawBytesHetPrefixAndMultiTpAdversary K) :
+    RawBytesHetAdaptiveChainAndMultiTpAdversary L K where
+  main rootPk extPks := do
+    let tok? ← (unifSpec + (((Fin (L + 1) → ByteArray) →ₒ Option ByteArray) +
+      MultiThirdPartyOracleSpec K)).query (Sum.inr (Sum.inl prefixDatas))
+    match tok? with
+    | none => pure ByteArray.empty
+    | some honestBytes =>
+        simulateQ (liftMultiTpToChainImpl L K)
+          (adv.main rootPk honestBytes extPks)
+
+private theorem sampleHetKeyVec_mem_support_iff :
+    ∀ {n : ℕ} (samps : Fin n → ProbComp (ByteArray × ByteArray))
+      (keys : Fin n → ByteArray × ByteArray),
+      keys ∈ support (sampleHetKeyVec samps) ↔ ∀ j : Fin n, keys j ∈ support (samps j)
+  | 0, _, _ => by
+      simp only [sampleHetKeyVec, support_pure, Set.mem_singleton_iff]
+      exact ⟨fun _ j => j.elim0, fun _ => funext fun j => j.elim0⟩
+  | n + 1, samps, keys => by
+      simp only [sampleHetKeyVec, mem_support_bind_iff, support_pure, Set.mem_singleton_iff]
+      constructor
+      · rintro ⟨x, hx, f, hf, rfl⟩ j
+        refine Fin.cases ?_ ?_ j
+        · simpa using hx
+        · intro j'; simpa using (sampleHetKeyVec_mem_support_iff (fun i => samps i.succ) f).mp hf j'
+      · intro h
+        refine ⟨keys 0, h 0, fun j => keys j.succ,
+          (sampleHetKeyVec_mem_support_iff (fun i => samps i.succ) _).mpr fun j => h j.succ, ?_⟩
+        funext j
+        refine Fin.cases rfl (fun _ => rfl) j
+
+private theorem decodeRawTokenOrDummy_eq_of_parseToken {ι : Type} {spec : OracleSpec ι}
+    (S : DeterministicSuite spec) (rootPk : PublicKey) (bytes' : ByteArray)
+    (tok' : Token) (allowSealed : Bool) (limits : DecodeLimits)
+    (hparse : Biscuit.parseToken S.toSignatureSuite rootPk bytes' allowSealed limits = .ok tok') :
+    decodeRawTokenOrDummy bytes' limits = tok'.raw := by
+  have ⟨hdec, _, _⟩ := parseToken_verify_sound S rootPk bytes' tok' allowSealed limits hparse
+  simp [decodeRawTokenOrDummy, hdec]
+
+private theorem hetChainKeysOf_mem_sampleHetKeyVec (S : DeterministicSuite unifSpec) {L Q : ℕ}
+    (algs : Fin (L + 2) → Algorithm)
+    {unexp : Fin (1 + Q * L) → ByteArray × ByteArray} {tail : Fin Q → ByteArray × ByteArray}
+    (hUnexp : unexp ∈ support (sampleHetKeyVec (fun idx => (S.algOf (unexpAlg algs idx)).keygen)))
+    (hTail : tail ∈ support (sampleKeyVec Q (S.algOf (algs (Fin.last (L + 1)))).keygen))
+    (q : Fin Q) :
+    chainKeysOf unexp tail q ∈ support (sampleHetKeyVec (fun j => (S.algOf (algs j)).keygen)) := by
+  have hu := (sampleHetKeyVec_mem_support_iff _ unexp).mp hUnexp
+  have ht := sampleKeyVec_mem_support_e2e _ Q hTail
+  refine (sampleHetKeyVec_mem_support_iff _ _).mpr fun j => ?_
+  dsimp only [chainKeysOf]
+  split
+  · rename_i h0
+    have hslot : slotOf L Q ⟨0, by omega⟩ = none := by simp [slotOf]
+    have halg : unexpAlg (Q := Q) algs ⟨0, by omega⟩ = algs j := by
+      simp only [unexpAlg, hslot]; congr 1; exact Fin.ext (by simp [h0])
+    rw [← halg]; exact hu ⟨0, by omega⟩
+  · rename_i h0
+    split
+    · rename_i hL
+      have hLpos : 0 < L := by omega
+      let idx : Fin (1 + Q * L) := slotIdxOf q ⟨j.val - 1, by omega⟩
+      have hne0 : idx.val ≠ 0 := by simp [idx, slotIdxOf]
+      have hsub : idx.val - 1 = q.val * L + (j.val - 1) := by simp [idx, slotIdxOf]; omega
+      have hdiv : (q.val * L + (j.val - 1)) / L = q.val := by
+        rw [Nat.mul_comm, Nat.mul_add_div hLpos, Nat.div_eq_of_lt (by omega), add_zero]
+      have hmod : (q.val * L + (j.val - 1)) % L = j.val - 1 := by
+        rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt (by omega)]
+      have hslot : slotOf L Q idx = some (q, ⟨j.val - 1, by omega⟩) := by
+        simp [slotOf, hne0, hsub, hdiv, hmod]
+      have halg : unexpAlg (Q := Q) algs idx = algs j := by
+        simp only [unexpAlg, hslot]; congr 1; exact Fin.ext (by simp; omega)
+      rw [← halg]; exact hu idx
+    · rename_i hL
+      have hjLast : j = Fin.last (L + 1) := Fin.ext (by simp [Fin.last]; omega)
+      simpa [hjLast] using ht q
+
+private theorem multiTpForgeEventAt_of_suffix_extKey {K : ℕ}
+    (S : DeterministicSuite unifSpec) (rootAlg : Algorithm) (extAlgs : Fin K → Algorithm)
+    (L : ℕ) (decodeLimits : DecodeLimits)
+    (admissible3P : Fin K → ByteArray × Signature → Bool)
+    (hadm3P : ∀ (r : Fin K) d ps, admissible3P r (d, ps) = true →
+      ∃ blk, decodeBlock d decodeLimits = .ok blk)
+    (rootPk : ByteArray) (extPks : Fin K → ByteArray)
+    (tpQueried : List (Fin K × ByteArray × Signature)) (tok' : RawToken)
+    (hverTrue : verifyChain S.toSignatureSuite ⟨rootAlg, rootPk⟩ tok' true = .ok ())
+    (hdecTok : ∀ k, k ≤ tok'.blocks.size →
+      ∃ blk, decodeBlock (blockAt tok' k).block decodeLimits = .ok blk)
+    (hTpAdm : ∀ q ∈ tpQueried, admissible3P q.1 q.2 = true)
+    (hnoQ : noQueriedSuffixMultiExt L extAlgs extPks tpQueried tok')
+    (hExt : ∃ m, L < m ∧ m ≤ tok'.blocks.size ∧
+      ∃ ext, (blockAt tok' m).externalSignature = some ext ∧
+        ext.publicKey ∈ allowedPksOf extAlgs extPks) :
+    ∃ r : Fin K, multiTpForgeEventAt S rootAlg extAlgs rootPk extPks tpQueried tok' r := by
+  obtain ⟨m, hmGt, hmLe, ext, hext, hpkMem⟩ := hExt
+  obtain ⟨r, hpkEq⟩ := List.mem_ofFn.mp hpkMem
+  have hps : prevSigAt tok' m = some (blockAt tok' (m - 1)).signature := by
+    have hsucc : m = (m - 1) + 1 := by omega
+    conv_lhs => rw [hsucc]
+    exact prevSigAt_succ tok' (m - 1)
+  refine ⟨r, hverTrue, ?_, m, by omega, hmLe, ext, (blockAt tok' (m - 1)).signature,
+    hext, hpkEq.symm, hps, hnoQ r m hmGt hmLe ext _ hext hpkEq.symm hps⟩
+  intro q hq _ i _ hile _ _ _
+  obtain ⟨blkQ, hdecQ⟩ := hadm3P q.1 q.2.1 q.2.2 (hTpAdm q hq)
+  obtain ⟨blkI, hdecI⟩ := hdecTok i hile
+  exact ⟨fun rest => decodeBlock_not_append_zero q.2.1 (blockAt tok' i).block
+      decodeLimits decodeLimits blkQ blkI hdecQ hdecI rest,
+    fun rest => decodeBlock_not_append_zero (blockAt tok' i).block q.2.1
+      decodeLimits decodeLimits blkI blkQ hdecI hdecQ rest⟩
+
+/-! ### 7a. Heterogeneous Model 1: Adaptive Root Minting + `K` Heterogeneous External Authorities -/
+
+/-- Advantage in the raw-byte heterogeneous adaptive root-minting + `K`-issuer authorization
+    experiment. -/
+noncomputable def rawBytesHetAdaptiveRootMultiTpAuthAdvantage {K : ℕ}
+    (S : DeterministicSuite unifSpec) (rootAlg : Algorithm) (extAlgs : Fin K → Algorithm)
+    (auth0 : (Fin K → ByteArray) → Authorizer) (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (admissibleMint : ByteArray → Bool) (admissible3P : Fin K → ByteArray × Signature → Bool)
+    (adv : RawBytesHetAdaptiveRootAndMultiTpAdversary K) : ℝ≥0∞ :=
+  ProbCompRuntime.probComp.evalDist (do
+    let t ← hetAdaptiveRootMintAndMultiTpTranscriptGen S rootAlg extAlgs admissibleMint admissible3P
+      (fun r e => simulateQ (liftRawMultiMintImpl RootMintReq K) (adv.main r e))
+    pure (rawBytesHetMultiTpAuthWin S rootAlg extAlgs 0 auth0 allowSealed decodeLimits
+      t.1 t.2.1 t.2.2.2.1 t.2.2.2.2)) {true}
+
+/-- **Heterogeneous Adaptive Root Minting + `K`-Issuer End-to-End Unforgeability (Zero `NoSublist`)**:
+    Against unbounded adaptive minting of denied authority tokens (with adversary-chosen `nextAlg`)
+    and `K` heterogeneous third-party signing oracles (`extAlgs : Fin K → Algorithm`), where
+    `auth0 extPks` may freely declare `trusting authority` and `trusting {extPk_r}` for any subset
+    of the `K` issuers, escalating any raw wire bytes to `.allow idx` without a legally-queried
+    endorsement from some issuer `r : Fin K` on a suffix block `m > 0` reduces tightly to
+    `Adv(root) + ∑ r : Fin K, Adv(tp r)` with zero `NoSublist` hypotheses. -/
+theorem biscuit_het_adaptive_root_mint_multi_tp_end_to_end_unforgeable {K : ℕ}
+    (S : DeterministicSuite unifSpec) (rootAlg : Algorithm) (extAlgs : Fin K → Algorithm)
+    (auth0 : (Fin K → ByteArray) → Authorizer) (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (admissibleMint : ByteArray → Bool) (admissible3P : Fin K → ByteArray × Signature → Bool)
+    (hadmMint : ∀ (extPks : Fin K → ByteArray) (authData : ByteArray),
+      admissibleMint authData = true →
+      ∃ (authBlk : Protobuf.Block) (authHonest : Authorizer),
+        decodeBlock authData decodeLimits = .ok authBlk ∧
+        loadAuthorityBlock (auth0 extPks) authBlk = .ok authHonest ∧
+        AuthorizerResolved authHonest ∧
+        AuthorizerPublicKeyScopesIn authHonest (allowedPksOf extAlgs extPks) ∧
+        FfiSymsOk authHonest.symbols (auth0 extPks).ffi ∧
+        ∀ idx, authHonest.authorize ≠ .allow idx)
+    (hadm3P : ∀ (r : Fin K) d ps, admissible3P r (d, ps) = true →
+      ∃ blk, decodeBlock d decodeLimits = .ok blk)
+    (hcap : ∀ extPks, StepCapOk (auth0 extPks).limits.maxSteps 0)
+    (adv : RawBytesHetAdaptiveRootAndMultiTpAdversary K) :
+    rawBytesHetAdaptiveRootMultiTpAuthAdvantage S rootAlg extAlgs auth0 allowSealed decodeLimits
+        admissibleMint admissible3P adv ≤
+      SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+        (hetAdaptiveRootMintReduction S rootAlg extAlgs admissibleMint admissible3P
+          (liftRawHetAdaptiveRootAndMultiTpAdv decodeLimits adv)) +
+      ∑ r : Fin K,
+        SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+          (hetAdaptiveRootMultiTpReduction S rootAlg extAlgs admissibleMint admissible3P
+            (liftRawHetAdaptiveRootAndMultiTpAdv decodeLimits adv) r) := by
+  let runRaw := fun r e => simulateQ (liftRawMultiMintImpl RootMintReq K) (adv.main r e)
+  let winTok : ByteArray → (Fin K → ByteArray) → List ByteArray →
+      List (Fin K × ByteArray × Signature) → RawToken → Bool := fun r e m q tk =>
+    decide (hetAdaptiveRootForgeEvent S rootAlg r m tk ∨
+      ∃ i : Fin K, hetAdaptiveMultiTpForgeEventAt S rootAlg extAlgs r e q tk i)
+  have hStep :
+      rawBytesHetAdaptiveRootMultiTpAuthAdvantage S rootAlg extAlgs auth0 allowSealed decodeLimits
+          admissibleMint admissible3P adv ≤
+        ProbCompRuntime.probComp.evalDist (do
+          let t ← hetAdaptiveRootMintAndMultiTpTranscriptGen S rootAlg extAlgs
+            admissibleMint admissible3P (liftRawHetAdaptiveRootAndMultiTpAdv decodeLimits adv).main
+          pure (winTok t.1 t.2.1 t.2.2.1 t.2.2.2.1 t.2.2.2.2)) {true} := by
+    rw [rawBytesHetAdaptiveRootMultiTpAuthAdvantage,
+      show (liftRawHetAdaptiveRootAndMultiTpAdv decodeLimits adv).main =
+        (fun r e => (fun bs => decodeRawTokenOrDummy bs decodeLimits) <$> runRaw r e) from rfl,
+      show hetAdaptiveRootMintAndMultiTpTranscriptGen S rootAlg extAlgs admissibleMint admissible3P
+          (fun r e => (fun bs => decodeRawTokenOrDummy bs decodeLimits) <$> runRaw r e) =
+        hetAdaptiveRootMintAndMultiTpTranscript S rootAlg extAlgs admissibleMint admissible3P
+          ⟨fun r e => (fun bs => decodeRawTokenOrDummy bs decodeLimits) <$> runRaw r e⟩ from rfl,
+      hetAdaptiveRootMintAndMultiTpTranscript_map_gen]
+    simp only [map_eq_bind_pure_comp, Function.comp_def, bind_assoc, pure_bind,
+      ProbCompRuntime.probComp_evalDist]
+    refine evalDist_bind_pure_bool_le _ _ _ ?_
+    rintro ⟨rootPk, extPks, mintedAuth, tpQueried, bytes'⟩ hsupp hwin
+    rw [rawBytesHetMultiTpAuthWin, decide_eq_true_eq] at hwin
+    obtain ⟨tok', auth', idx, hparse, hadd, hallow, hnoQ⟩ := hwin
+    have hrawEq := decodeRawTokenOrDummy_eq_of_parseToken S ⟨rootAlg, rootPk⟩ bytes' tok'
+      allowSealed decodeLimits hparse
+    rw [hrawEq]; dsimp only [winTok]; rw [decide_eq_true_eq]
+    obtain ⟨hMintAdm, hTpAdm⟩ := hetAdaptiveRootMintAndMultiTpTranscriptGen_support_inv
+      S rootAlg extAlgs admissibleMint admissible3P runRaw hsupp
+    obtain ⟨_, hvalid, _⟩ := parseToken_verify_sound S ⟨rootAlg, rootPk⟩ bytes' tok'
+      allowSealed decodeLimits hparse
+    have hverTrue : verifyChain S.toSignatureSuite ⟨rootAlg, rootPk⟩ tok'.raw true = .ok () :=
+      verifyChain_allowSealed_true S ⟨rootAlg, rootPk⟩ tok'.raw allowSealed
+        ((verifyChain_ok_iff S ⟨rootAlg, rootPk⟩ tok'.raw allowSealed).mpr hvalid)
+    obtain ⟨_, hdecTok⟩ := parseToken_blocks_decode S ⟨rootAlg, rootPk⟩ bytes' tok'
+      allowSealed decodeLimits hparse
+    by_cases hmem : tok'.raw.authority.block ∈ mintedAuth
+    · right
+      obtain ⟨authBlk, authHonest, hdecAuth, hloadAuth, hres, hpkIn, hffi, hdeny⟩ :=
+        hadmMint extPks tok'.raw.authority.block (hMintAdm _ hmem)
+      have hloadPref : loadPrefixBlocks (auth0 extPks) [authBlk] = .ok authHonest := by
+        rw [loadPrefixBlocks_singleton_eq]; exact hloadAuth
+      rcases parseToken_same_prefix_implies_honest_allow_or_suffix_extKey S ⟨rootAlg, rootPk⟩ 0
+          (fun _ => tok'.raw.authority.block) [authBlk] (allowedPksOf extAlgs extPks)
+          (auth0 extPks) authHonest allowSealed decodeLimits bytes' tok' auth' idx rfl
+          (fun _ => by simp; exact hdecAuth)
+          hloadPref (hcap extPks) hres hpkIn hffi hparse (Nat.zero_le _)
+          (fun _ => ⟨by simp [blockAt], by simp [blockAt, hvalid.1.2]⟩)
+          hadd hallow with hall | hExt
+      · exact absurd hall (hdeny idx)
+      · exact multiTpForgeEventAt_of_suffix_extKey S rootAlg extAlgs 0 decodeLimits
+          admissible3P hadm3P rootPk extPks tpQueried tok'.raw hverTrue
+          (fun k hk => ⟨_, hdecTok k hk⟩) hTpAdm hnoQ hExt
+    · left
+      exact ⟨hverTrue, decodeBlock_first_byte_ne_zero _ _ _ (hdecTok 0 (Nat.zero_le _)), hmem⟩
+  exact hStep.trans (het_adaptive_root_mint_and_multi_tp_bound S rootAlg extAlgs
+    admissibleMint admissible3P (liftRawHetAdaptiveRootAndMultiTpAdv decodeLimits adv)
+    winTok (fun _ _ _ _ _ _ hw => of_decide_eq_true hw))
+
+/-- Advantage in the raw-byte heterogeneous adaptive root-minting experiment with `K = 0`
+    external authorities (unconditional `rawBytesAuthEscalationWin`). -/
+noncomputable def rawBytesHetAdaptiveRootNoTpAuthAdvantage
+    (S : DeterministicSuite unifSpec) (rootAlg : Algorithm)
+    (auth0 : Authorizer) (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (admissibleMint : ByteArray → Bool)
+    (adv : RawBytesHetAdaptiveRootAndMultiTpAdversary 0) : ℝ≥0∞ :=
+  ProbCompRuntime.probComp.evalDist (do
+    let t ← hetAdaptiveRootMintAndMultiTpTranscriptGen S rootAlg finZeroElim admissibleMint
+      (fun r => r.elim0)
+      (fun r e => simulateQ (liftRawMultiMintImpl RootMintReq 0) (adv.main r e))
+    pure (rawBytesAuthEscalationWin S rootAlg auth0 allowSealed decodeLimits t.1 t.2.2.2.2)) {true}
+
+/-- **`K = 0` Unconditional Corollary — Heterogeneous Adaptive Root Minting (`1×` EUF-CMA)**:
+    When `K = 0` and every admitted authority block yields an `AuthorizerNoPublicKeyScopes`
+    authorizer, `noQueriedSuffixMultiExt` vacates and the third-party sum vanishes to `0`. -/
+theorem biscuit_het_adaptive_root_mint_no_tp_end_to_end_unforgeable
+    (S : DeterministicSuite unifSpec) (rootAlg : Algorithm)
+    (auth0 : Authorizer) (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (admissibleMint : ByteArray → Bool)
+    (hadmMint : ∀ authData : ByteArray, admissibleMint authData = true →
+      ∃ (authBlk : Protobuf.Block) (authHonest : Authorizer),
+        decodeBlock authData decodeLimits = .ok authBlk ∧
+        loadAuthorityBlock auth0 authBlk = .ok authHonest ∧
+        AuthorizerResolved authHonest ∧
+        AuthorizerNoPublicKeyScopes authHonest ∧
+        FfiSymsOk authHonest.symbols auth0.ffi ∧
+        ∀ idx, authHonest.authorize ≠ .allow idx)
+    (hcap : StepCapOk auth0.limits.maxSteps 0)
+    (adv : RawBytesHetAdaptiveRootAndMultiTpAdversary 0) :
+    rawBytesHetAdaptiveRootNoTpAuthAdvantage S rootAlg auth0 allowSealed decodeLimits
+        admissibleMint adv ≤
+      SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+        (hetAdaptiveRootMintReduction S rootAlg finZeroElim admissibleMint (fun r => r.elim0)
+          (liftRawHetAdaptiveRootAndMultiTpAdv decodeLimits adv)) := by
+  have h := biscuit_het_adaptive_root_mint_multi_tp_end_to_end_unforgeable
+    S rootAlg finZeroElim (fun _ => auth0) allowSealed decodeLimits
+    admissibleMint (fun r => r.elim0)
+    (fun extPks authData hadm => by
+      obtain ⟨b, ah, hb, hl, hr, hnp, hf, hd⟩ := hadmMint authData hadm
+      exact ⟨b, ah, hb, hl, hr, authorizerNoPublicKeyScopes_imp_in ah _ hnp, hf, hd⟩)
+    (fun r => r.elim0) (fun _ => hcap) adv
+  have hEq : rawBytesHetAdaptiveRootNoTpAuthAdvantage S rootAlg auth0 allowSealed decodeLimits
+      admissibleMint adv =
+    rawBytesHetAdaptiveRootMultiTpAuthAdvantage S rootAlg finZeroElim (fun _ => auth0)
+      allowSealed decodeLimits admissibleMint (fun r => r.elim0) adv := by
+    unfold rawBytesHetAdaptiveRootNoTpAuthAdvantage rawBytesHetAdaptiveRootMultiTpAuthAdvantage
+    simp only [rawBytesHetMultiTpAuthWin_zero]
+  rw [hEq]
+  simpa using h
+
+/-! ### 7b. Heterogeneous Model 2: `Q`-Query Adaptive `(L + 1)`-Block Chain Minting
+    + `K` Heterogeneous External Authorities -/
+
+/-- Advantage in the unified raw-byte heterogeneous `Q`-query adaptive `(L + 1)`-block
+    chain-minting + `K`-issuer authorization experiment. -/
+noncomputable def rawBytesHetUnifiedMultiblockMultiTpAuthAdvantage {L K : ℕ}
+    (S : DeterministicSuite unifSpec) (algs : Fin (L + 2) → Algorithm)
+    (extAlgs : Fin K → Algorithm) (Q : ℕ)
+    (auth0 : (Fin K → ByteArray) → Authorizer) (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (admissibleChain : (Fin (L + 1) → ByteArray) → Bool)
+    (admissible3P : Fin K → ByteArray × Signature → Bool)
+    (adv : RawBytesHetAdaptiveChainAndMultiTpAdversary L K) : ℝ≥0∞ :=
+  ProbCompRuntime.probComp.evalDist (do
+    let t ← hetAdaptiveChainMintAndMultiTpTranscriptGen S algs extAlgs Q
+      admissibleChain admissible3P
+      (fun r e => simulateQ (liftRawMultiMintImpl (Fin (L + 1) → ByteArray) K) (adv.main r e))
+    pure (rawBytesHetMultiTpAuthWin S (algs ⟨0, by omega⟩) extAlgs L auth0
+      allowSealed decodeLimits (t.1 ⟨0, by omega⟩).1 t.2.2.1 t.2.2.2.2.1 t.2.2.2.2.2)) {true}
+
+/-- **Master Unified Heterogeneous + `K`-Issuer End-to-End Authorization Unforgeability
+    (Zero `NoSublist`, Zero Slot-Guessing Loss)**:
+    Simultaneously combines over serialized raw wire bytes
+    (`Biscuit.parseToken → Authorizer.addToken → Authorizer.authorize`):
+    1. `Q`-query adaptive `(L + 1)`-block heterogeneous chain minting (`algs : Fin (L + 2) → Algorithm`)
+       with exposed `.nextSecret` tail keys,
+    2. simultaneous guarded third-party signing oracles for `K` heterogeneous issuers
+       (`extAlgs : Fin K → Algorithm`),
+    3. arbitrary `trusting authority`, `trusting previous` (across `0 .. L`), and
+       `trusting {extPk_r}` scopes across `auth0 extPks` and blocks `0 .. L`,
+    with zero `NoSublist` hypotheses and tight per-slot + per-issuer EUF-CMA bounds. -/
+theorem biscuit_het_unified_multiblock_multi_tp_end_to_end_unforgeable {L K : ℕ}
+    (S : DeterministicSuite unifSpec) (algs : Fin (L + 2) → Algorithm)
+    (extAlgs : Fin K → Algorithm) (Q : ℕ)
+    (auth0 : (Fin K → ByteArray) → Authorizer) (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (admissibleChain : (Fin (L + 1) → ByteArray) → Bool)
+    (admissible3P : Fin K → ByteArray × Signature → Bool)
+    (hadmChain : ∀ (extPks : Fin K → ByteArray) (datas : Fin (L + 1) → ByteArray),
+      admissibleChain datas = true →
+      ∃ (prefixBlks : List Protobuf.Block) (authHonest : Authorizer)
+        (_ : prefixBlks.length = L + 1),
+        (∀ k : Fin (L + 1), decodeBlock (datas k) decodeLimits = .ok (prefixBlks[k.val]'(by omega))) ∧
+        loadPrefixBlocks (auth0 extPks) prefixBlks = .ok authHonest ∧
+        AuthorizerResolved authHonest ∧
+        AuthorizerPublicKeyScopesIn authHonest (allowedPksOf extAlgs extPks) ∧
+        FfiSymsOk authHonest.symbols (auth0 extPks).ffi ∧
+        ∀ idx, authHonest.authorize ≠ .allow idx)
+    (hadm3P : ∀ (r : Fin K) d ps, admissible3P r (d, ps) = true →
+      ∃ blk, decodeBlock d decodeLimits = .ok blk)
+    (hcap : ∀ extPks, StepCapOk (auth0 extPks).limits.maxSteps 0)
+    (hSignFromSk : ∀ alg pk sk, S.publicOfSk alg sk = some pk →
+      ∀ msg σ, σ ∈ support ((S.algOf alg).sign pk sk msg) → S.verifyFn alg pk msg σ = true)
+    (adv : RawBytesHetAdaptiveChainAndMultiTpAdversary L K) :
+    rawBytesHetUnifiedMultiblockMultiTpAuthAdvantage S algs extAlgs Q auth0 allowSealed
+        decodeLimits admissibleChain admissible3P adv ≤
+      SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+        (hetAdaptiveChainRootReduction S algs extAlgs Q admissibleChain admissible3P
+          (liftRawHetAdaptiveChainAndMultiTpAdv L decodeLimits adv)) +
+      ∑ q : Fin Q, ∑ i : Fin L,
+        SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+          (hetAdaptiveChainSlotReduction S algs extAlgs Q admissibleChain admissible3P
+            (liftRawHetAdaptiveChainAndMultiTpAdv L decodeLimits adv) q i) +
+      ∑ r : Fin K,
+        SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+          (hetAdaptiveChainMultiTpReduction S algs extAlgs Q admissibleChain admissible3P
+            (liftRawHetAdaptiveChainAndMultiTpAdv L decodeLimits adv) r) := by
+  let runRaw := fun r e => simulateQ (liftRawMultiMintImpl (Fin (L + 1) → ByteArray) K) (adv.main r e)
+  let winTok : (Fin (1 + Q * L) → ByteArray × ByteArray) →
+      (Fin Q → ByteArray × ByteArray) → (Fin K → ByteArray) →
+      List (MintedChainEntry L Q) → List (Fin K × ByteArray × Signature) → RawToken → Bool :=
+    fun u tl e m q tk =>
+      decide (hetAdaptiveChainForgeEvent S algs u tl m tk ∨
+        ∃ r : Fin K, hetAdaptiveMultiTpForgeEventAt S (algs ⟨0, by omega⟩) extAlgs
+          (u ⟨0, by omega⟩).1 e q tk r)
+  have hStep :
+      rawBytesHetUnifiedMultiblockMultiTpAuthAdvantage S algs extAlgs Q auth0 allowSealed
+          decodeLimits admissibleChain admissible3P adv ≤
+        ProbCompRuntime.probComp.evalDist (do
+          let t ← hetAdaptiveChainMintAndMultiTpTranscriptGen S algs extAlgs Q
+            admissibleChain admissible3P (liftRawHetAdaptiveChainAndMultiTpAdv L decodeLimits adv).main
+          pure (winTok t.1 t.2.1 t.2.2.1 t.2.2.2.1 t.2.2.2.2.1 t.2.2.2.2.2)) {true} := by
+    rw [rawBytesHetUnifiedMultiblockMultiTpAuthAdvantage,
+      show (liftRawHetAdaptiveChainAndMultiTpAdv L decodeLimits adv).main =
+        (fun r e => (fun bs => decodeRawTokenOrDummy bs decodeLimits) <$> runRaw r e) from rfl,
+      show hetAdaptiveChainMintAndMultiTpTranscriptGen S algs extAlgs Q admissibleChain admissible3P
+          (fun r e => (fun bs => decodeRawTokenOrDummy bs decodeLimits) <$> runRaw r e) =
+        hetAdaptiveChainMintAndMultiTpTranscript S algs extAlgs Q admissibleChain admissible3P
+          ⟨fun r e => (fun bs => decodeRawTokenOrDummy bs decodeLimits) <$> runRaw r e⟩ from rfl,
+      hetAdaptiveChainMintAndMultiTpTranscript_map_gen]
+    simp only [map_eq_bind_pure_comp, Function.comp_def, bind_assoc, pure_bind,
+      ProbCompRuntime.probComp_evalDist]
+    refine evalDist_bind_pure_bool_le _ _ _ ?_
+    rintro ⟨unexp, tail, extPks, minted, tpQueried, bytes'⟩ hsupp hwin
+    rw [rawBytesHetMultiTpAuthWin, decide_eq_true_eq] at hwin
+    obtain ⟨tok', auth', idx, hparse, hadd, hallow, hnoQ⟩ := hwin
+    let rootPk : PublicKey := ⟨algs ⟨0, by omega⟩, (unexp ⟨0, by omega⟩).1⟩
+    have hrawEq := decodeRawTokenOrDummy_eq_of_parseToken S rootPk bytes' tok'
+      allowSealed decodeLimits hparse
+    rw [hrawEq]; dsimp only [winTok]; rw [decide_eq_true_eq]
+    obtain ⟨hUnexp, hTail, hChainAdm, hChainWit, hTpAdm⟩ :=
+      hetAdaptiveChainMintAndMultiTpTranscriptGen_support_inv
+        S algs extAlgs Q admissibleChain admissible3P runRaw hsupp
+    obtain ⟨_, hvalid, _⟩ := parseToken_verify_sound S rootPk bytes' tok'
+      allowSealed decodeLimits hparse
+    have hverTrue : verifyChain S.toSignatureSuite rootPk tok'.raw true = .ok () :=
+      verifyChain_allowSealed_true S rootPk tok'.raw allowSealed
+        ((verifyChain_ok_iff S rootPk tok'.raw allowSealed).mpr hvalid)
+    obtain ⟨_, hdecTok⟩ := parseToken_blocks_decode S rootPk bytes' tok'
+      allowSealed decodeLimits hparse
+    obtain ⟨msg0, hmsg0, _⟩ := hvalid.2.1 0 (Nat.zero_le _)
+    by_cases hmatch0 : ∃ e ∈ minted, msg0 = (e.pairs ⟨0, by omega⟩).1
+    · obtain ⟨e, heM, heMsg0⟩ := hmatch0
+      by_cases hatt : ∃ k : Fin L,
+          hetChainForgeAt S algs (chainKeysOf unexp tail e.qIdx) e.pairs tok'.raw k.succ = true
+      · exact .inl ⟨hverTrue, .inr ⟨e, heM, hatt⟩⟩
+      · right
+        have hnoForge : ∀ k : Fin (L + 1),
+            hetChainForgeAt S algs (chainKeysOf unexp tail e.qIdx) e.pairs tok'.raw k = false := by
+          intro k
+          refine Fin.cases ?_ ?_ k
+          · cases hk0 : hetChainForgeAt S algs (chainKeysOf unexp tail e.qIdx) e.pairs tok'.raw 0 with
+            | false => rfl
+            | true =>
+                rw [hetChainForgeAt, decide_eq_true_eq] at hk0
+                rcases hk0.2 with ⟨_, _, m', hm', hne⟩ | ⟨heqSz, _⟩
+                · simp only [Fin.val_zero] at hm'; rw [hmsg0] at hm'; cases hm'; exact absurd heMsg0 hne
+                · simp at heqSz
+          · intro k'
+            cases hk' : hetChainForgeAt S algs (chainKeysOf unexp tail e.qIdx) e.pairs tok'.raw k'.succ with
+            | false => rfl
+            | true => exact absurd ⟨k', hk'⟩ hatt
+        obtain ⟨prefixBlks, authHonest, hLen, hdecPref, hloadHonest, hres, hpkIn, hffi, hdeny⟩ :=
+          hadmChain extPks e.datas (hChainAdm e heM)
+        obtain ⟨honTok, hbc⟩ := hChainWit e heM
+        have hKeys := hetChainKeysOf_mem_sampleHetKeyVec S algs hUnexp hTail e.qIdx
+        have hKeys0 : (chainKeysOf unexp tail e.qIdx ⟨0, by omega⟩).1 = (unexp ⟨0, by omega⟩).1 := by
+          simp [chainKeysOf]
+        have hver' : verifyChain S.toSignatureSuite
+            ⟨algs ⟨0, by omega⟩, (chainKeysOf unexp tail e.qIdx ⟨0, by omega⟩).1⟩ tok'.raw true = .ok () := by
+          rwa [hKeys0]
+        have hproto : ∀ i ≤ tok'.raw.blocks.size,
+            (blockAt tok'.raw i).block.size = 0 ∨ (blockAt tok'.raw i).block.get! 0 ≠ 0 :=
+          fun i hi => decodeBlock_first_byte_ne_zero _ _ _ (hdecTok i hi)
+        have h₁₂ : ∀ k : Fin (L + 1), 1 ≤ k.val → k.val ≤ tok'.raw.blocks.size →
+            ∀ rest, (blockAt tok'.raw k.val).block.data.toList ≠ (e.datas k).data.toList ++ 0 :: rest :=
+          fun k _ hkle rest => decodeBlock_not_append_zero (e.datas k) (blockAt tok'.raw k.val).block
+            decodeLimits decodeLimits _ _ (hdecPref k) (hdecTok k.val hkle) rest
+        have h₂₁ : ∀ k : Fin (L + 1), 1 ≤ k.val → k.val ≤ tok'.raw.blocks.size →
+            ∀ rest, (e.datas k).data.toList ≠ (blockAt tok'.raw k.val).block.data.toList ++ 0 :: rest :=
+          fun k _ hkle rest => decodeBlock_not_append_zero (blockAt tok'.raw k.val).block (e.datas k)
+            decodeLimits decodeLimits _ _ (hdecTok k.val hkle) (hdecPref k) rest
+        obtain ⟨hlen, hpref⟩ := hetChain_no_forge_extracts_prefix S algs e.datas
+          (chainKeysOf unexp tail e.qIdx) e.pairs honTok hKeys hbc hSignFromSk tok'.raw
+          hver' hproto h₁₂ h₂₁ hnoForge
+        rcases parseToken_same_prefix_implies_honest_allow_or_suffix_extKey S rootPk L e.datas
+            prefixBlks (allowedPksOf extAlgs extPks) (auth0 extPks) authHonest allowSealed decodeLimits
+            bytes' tok' auth' idx hLen hdecPref hloadHonest (hcap extPks) hres hpkIn hffi hparse
+            hlen (fun k => ⟨(hpref k).1, (hpref k).2.2⟩) hadd hallow with hall | hExt
+        · exact absurd hall (hdeny idx)
+        · exact multiTpForgeEventAt_of_suffix_extKey S (algs ⟨0, by omega⟩) extAlgs L decodeLimits
+            admissible3P hadm3P (unexp ⟨0, by omega⟩).1 extPks tpQueried tok'.raw hverTrue
+            (fun k hk => ⟨_, hdecTok k hk⟩) hTpAdm hnoQ hExt
+    · left
+      exact ⟨hverTrue, .inl ⟨msg0, hmsg0, fun e heM heq => hmatch0 ⟨e, heM, heq⟩⟩⟩
+  exact hStep.trans (het_adaptive_multiblock_mint_and_multi_tp_bound S algs extAlgs Q
+    admissibleChain admissible3P hSignFromSk
+    (liftRawHetAdaptiveChainAndMultiTpAdv L decodeLimits adv)
+    winTok (fun _ _ _ _ _ _ _ hw => of_decide_eq_true hw))
+
+/-- Advantage in the raw-byte heterogeneous `Q`-query adaptive `(L + 1)`-block chain-minting
+    experiment with `K = 0` external authorities (unconditional `rawBytesAuthEscalationWin`). -/
+noncomputable def rawBytesHetAdaptiveMultiblockNoTpAuthAdvantage {L : ℕ}
+    (S : DeterministicSuite unifSpec) (algs : Fin (L + 2) → Algorithm) (Q : ℕ)
+    (auth0 : Authorizer) (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (admissibleChain : (Fin (L + 1) → ByteArray) → Bool)
+    (adv : RawBytesHetAdaptiveChainAndMultiTpAdversary L 0) : ℝ≥0∞ :=
+  ProbCompRuntime.probComp.evalDist (do
+    let t ← hetAdaptiveChainMintAndMultiTpTranscriptGen S algs finZeroElim Q
+      admissibleChain (fun r => r.elim0)
+      (fun r e => simulateQ (liftRawMultiMintImpl (Fin (L + 1) → ByteArray) 0) (adv.main r e))
+    pure (rawBytesAuthEscalationWin S (algs ⟨0, by omega⟩) auth0 allowSealed decodeLimits
+      (t.1 ⟨0, by omega⟩).1 t.2.2.2.2.2)) {true}
+
+/-- **`K = 0` Unconditional Corollary — Heterogeneous Adaptive Multi-Block Chain
+    (Zero `NoSublist`, Zero Slot-Guessing Loss)**:
+    When `K = 0` and every admitted `(L + 1)`-block chain yields an `AuthorizerNoPublicKeyScopes`
+    authorizer, `noQueriedSuffixMultiExt` vacates and the third-party sum vanishes to `0`. -/
+theorem biscuit_het_adaptive_multiblock_no_tp_end_to_end_unforgeable {L : ℕ}
+    (S : DeterministicSuite unifSpec) (algs : Fin (L + 2) → Algorithm) (Q : ℕ)
+    (auth0 : Authorizer) (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (admissibleChain : (Fin (L + 1) → ByteArray) → Bool)
+    (hadmChain : ∀ datas : Fin (L + 1) → ByteArray, admissibleChain datas = true →
+      ∃ (prefixBlks : List Protobuf.Block) (authHonest : Authorizer)
+        (_ : prefixBlks.length = L + 1),
+        (∀ k : Fin (L + 1), decodeBlock (datas k) decodeLimits = .ok (prefixBlks[k.val]'(by omega))) ∧
+        loadPrefixBlocks auth0 prefixBlks = .ok authHonest ∧
+        AuthorizerResolved authHonest ∧
+        AuthorizerNoPublicKeyScopes authHonest ∧
+        FfiSymsOk authHonest.symbols auth0.ffi ∧
+        ∀ idx, authHonest.authorize ≠ .allow idx)
+    (hcap : StepCapOk auth0.limits.maxSteps 0)
+    (hSignFromSk : ∀ alg pk sk, S.publicOfSk alg sk = some pk →
+      ∀ msg σ, σ ∈ support ((S.algOf alg).sign pk sk msg) → S.verifyFn alg pk msg σ = true)
+    (adv : RawBytesHetAdaptiveChainAndMultiTpAdversary L 0) :
+    rawBytesHetAdaptiveMultiblockNoTpAuthAdvantage S algs Q auth0 allowSealed decodeLimits
+        admissibleChain adv ≤
+      SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+        (hetAdaptiveChainRootReduction S algs finZeroElim Q admissibleChain (fun r => r.elim0)
+          (liftRawHetAdaptiveChainAndMultiTpAdv L decodeLimits adv)) +
+      ∑ q : Fin Q, ∑ i : Fin L,
+        SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+          (hetAdaptiveChainSlotReduction S algs finZeroElim Q admissibleChain (fun r => r.elim0)
+            (liftRawHetAdaptiveChainAndMultiTpAdv L decodeLimits adv) q i) := by
+  have h := biscuit_het_unified_multiblock_multi_tp_end_to_end_unforgeable
+    S algs finZeroElim Q (fun _ => auth0) allowSealed decodeLimits
+    admissibleChain (fun r => r.elim0)
+    (fun extPks datas hadm => by
+      obtain ⟨pb, ah, hlen, hdec, hl, hr, hnp, hf, hd⟩ := hadmChain datas hadm
+      exact ⟨pb, ah, hlen, hdec, hl, hr, authorizerNoPublicKeyScopes_imp_in ah _ hnp, hf, hd⟩)
+    (fun r => r.elim0) (fun _ => hcap) hSignFromSk adv
+  have hEq : rawBytesHetAdaptiveMultiblockNoTpAuthAdvantage S algs Q auth0 allowSealed decodeLimits
+      admissibleChain adv =
+    rawBytesHetUnifiedMultiblockMultiTpAuthAdvantage S algs finZeroElim Q (fun _ => auth0)
+      allowSealed decodeLimits admissibleChain (fun r => r.elim0) adv := by
+    unfold rawBytesHetAdaptiveMultiblockNoTpAuthAdvantage
+      rawBytesHetUnifiedMultiblockMultiTpAuthAdvantage
+    simp only [rawBytesHetMultiTpAuthWin_zero]
+  rw [hEq]
+  simpa using h
+
+/-! ### 7c. Heterogeneous Prefix + `K` Heterogeneous External Authorities (`Q = 1` Specialization) -/
+
+/-- Per-slot black-box EUF-CMA reduction attacking `S.algOf (algs k.castSucc)` for a fixed
+    heterogeneous `(L + 1)`-block prefix and `K` external authorities. -/
+def hetPrefixSlotReduction {L K : ℕ}
+    (S : DeterministicSuite unifSpec) (algs : Fin (L + 2) → Algorithm)
+    (extAlgs : Fin K → Algorithm) (prefixDatas : Fin (L + 1) → ByteArray)
+    (admissible3P : Fin K → ByteArray × Signature → Bool) (decodeLimits : DecodeLimits)
+    (adv : RawBytesHetPrefixAndMultiTpAdversary K) (k : Fin (L + 1)) :
+    SignatureAlg.UnforgeableAdversary (S.algOf (algs k.castSucc)) :=
+  Fin.cases
+    (hetAdaptiveChainRootReduction S algs extAlgs 1 (fun ds => decide (ds = prefixDatas))
+      admissible3P (liftRawHetAdaptiveChainAndMultiTpAdv L decodeLimits
+        (liftRawHetPrefixToChainAdv L prefixDatas adv)))
+    (fun i => hetAdaptiveChainSlotReduction S algs extAlgs 1 (fun ds => decide (ds = prefixDatas))
+      admissible3P (liftRawHetAdaptiveChainAndMultiTpAdv L decodeLimits
+        (liftRawHetPrefixToChainAdv L prefixDatas adv)) 0 i)
+    k
+
+/-- Per-issuer black-box EUF-CMA reduction attacking `S.algOf (extAlgs r)` for a fixed
+    heterogeneous `(L + 1)`-block prefix and `K` external authorities. -/
+def hetPrefixMultiTpReduction {L K : ℕ}
+    (S : DeterministicSuite unifSpec) (algs : Fin (L + 2) → Algorithm)
+    (extAlgs : Fin K → Algorithm) (prefixDatas : Fin (L + 1) → ByteArray)
+    (admissible3P : Fin K → ByteArray × Signature → Bool) (decodeLimits : DecodeLimits)
+    (adv : RawBytesHetPrefixAndMultiTpAdversary K) (r : Fin K) :
+    SignatureAlg.UnforgeableAdversary (S.algOf (extAlgs r)) :=
+  hetAdaptiveChainMultiTpReduction S algs extAlgs 1 (fun ds => decide (ds = prefixDatas))
+    admissible3P (liftRawHetAdaptiveChainAndMultiTpAdv L decodeLimits
+      (liftRawHetPrefixToChainAdv L prefixDatas adv)) r
+
+/-- Advantage in the raw-byte heterogeneous fixed-prefix + `K`-issuer authorization experiment. -/
+noncomputable def rawBytesHetPrefixMultiTpAuthAdvantage {L K : ℕ}
+    (S : DeterministicSuite unifSpec) (algs : Fin (L + 2) → Algorithm)
+    (extAlgs : Fin K → Algorithm) (prefixDatas : Fin (L + 1) → ByteArray)
+    (auth0 : (Fin K → ByteArray) → Authorizer) (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (admissible3P : Fin K → ByteArray × Signature → Bool)
+    (adv : RawBytesHetPrefixAndMultiTpAdversary K) : ℝ≥0∞ :=
+  rawBytesHetUnifiedMultiblockMultiTpAuthAdvantage S algs extAlgs 1 auth0 allowSealed decodeLimits
+    (fun ds => decide (ds = prefixDatas)) admissible3P
+    (liftRawHetPrefixToChainAdv L prefixDatas adv)
+
+/-- **Heterogeneous Prefix + `K`-Issuer End-to-End Authorization Unforgeability (Zero `NoSublist`)**:
+    Over an `(L + 1)`-block heterogeneous honest prefix (`algs : Fin (L + 2) → Algorithm`) and
+    `K` heterogeneous third-party signing oracles (`extAlgs : Fin K → Algorithm`), allowing
+    arbitrary `trusting authority`, `trusting previous` (across `0 .. L`), and `trusting {extPk_r}`
+    scopes, escalating any raw wire bytes to `.allow idx` without a legally-queried endorsement
+    from some issuer `r : Fin K` on a suffix block `m > L` is bounded by
+    `∑ k : Fin (L + 1), Adv(slot k) + ∑ r : Fin K, Adv(tp r)` with zero `NoSublist` hypotheses. -/
+theorem biscuit_het_prefix_end_to_end_authorization_unforgeable {L K : ℕ}
+    (S : DeterministicSuite unifSpec) (algs : Fin (L + 2) → Algorithm)
+    (extAlgs : Fin K → Algorithm) (prefixDatas : Fin (L + 1) → ByteArray)
+    (prefixBlks : List Protobuf.Block)
+    (auth0 authHonest : (Fin K → ByteArray) → Authorizer)
+    (allowSealed : Bool) (decodeLimits : DecodeLimits)
+    (admissible3P : Fin K → ByteArray × Signature → Bool)
+    (hLen : prefixBlks.length = L + 1)
+    (hdecPref : ∀ k : Fin (L + 1),
+      decodeBlock (prefixDatas k) decodeLimits = .ok (prefixBlks[k.val]'(by omega)))
+    (hloadHonest : ∀ extPks, loadPrefixBlocks (auth0 extPks) prefixBlks = .ok (authHonest extPks))
+    (hcap : ∀ extPks, StepCapOk (auth0 extPks).limits.maxSteps 0)
+    (hres : ∀ extPks, AuthorizerResolved (authHonest extPks))
+    (hpkIn : ∀ extPks, AuthorizerPublicKeyScopesIn (authHonest extPks) (allowedPksOf extAlgs extPks))
+    (hffi : ∀ extPks, FfiSymsOk (authHonest extPks).symbols (auth0 extPks).ffi)
+    (hdeny : ∀ extPks idx, (authHonest extPks).authorize ≠ .allow idx)
+    (hadm3P : ∀ (r : Fin K) d ps, admissible3P r (d, ps) = true →
+      ∃ blk, decodeBlock d decodeLimits = .ok blk)
+    (hSignFromSk : ∀ alg pk sk, S.publicOfSk alg sk = some pk →
+      ∀ msg σ, σ ∈ support ((S.algOf alg).sign pk sk msg) → S.verifyFn alg pk msg σ = true)
+    (adv : RawBytesHetPrefixAndMultiTpAdversary K) :
+    rawBytesHetPrefixMultiTpAuthAdvantage S algs extAlgs prefixDatas auth0 allowSealed
+        decodeLimits admissible3P adv ≤
+      ∑ k : Fin (L + 1),
+        SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+          (hetPrefixSlotReduction S algs extAlgs prefixDatas admissible3P decodeLimits adv k) +
+      ∑ r : Fin K,
+        SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+          (hetPrefixMultiTpReduction S algs extAlgs prefixDatas admissible3P decodeLimits adv r) := by
+  have h := biscuit_het_unified_multiblock_multi_tp_end_to_end_unforgeable
+    S algs extAlgs 1 auth0 allowSealed decodeLimits
+    (fun ds => decide (ds = prefixDatas)) admissible3P
+    (fun extPks datas hds => by
+      have heq : datas = prefixDatas := of_decide_eq_true hds
+      subst heq
+      exact ⟨prefixBlks, authHonest extPks, hLen, hdecPref, hloadHonest extPks,
+        hres extPks, hpkIn extPks, hffi extPks, hdeny extPks⟩)
+    hadm3P hcap hSignFromSk (liftRawHetPrefixToChainAdv L prefixDatas adv)
+  rw [Fin.sum_univ_one] at h
+  have hsum :
+      ∑ k : Fin (L + 1),
+        SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+          (hetPrefixSlotReduction S algs extAlgs prefixDatas admissible3P decodeLimits adv k) =
+      SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+        (hetAdaptiveChainRootReduction S algs extAlgs 1 (fun ds => decide (ds = prefixDatas))
+          admissible3P (liftRawHetAdaptiveChainAndMultiTpAdv L decodeLimits
+            (liftRawHetPrefixToChainAdv L prefixDatas adv))) +
+      ∑ i : Fin L,
+        SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+          (hetAdaptiveChainSlotReduction S algs extAlgs 1 (fun ds => decide (ds = prefixDatas))
+            admissible3P (liftRawHetAdaptiveChainAndMultiTpAdv L decodeLimits
+              (liftRawHetPrefixToChainAdv L prefixDatas adv)) 0 i) := by
+    rw [Fin.sum_univ_succ]
+    rfl
+  rw [hsum]
+  exact h
+
+end HetMultiIssuerEndToEnd
+
+/-! ## 8. Adaptive Multi-Token & Third-Party End-to-End Theorems over Raw Wire Bytes -/
 
 section AdaptiveUnifiedEndToEnd
 
@@ -2387,6 +3348,32 @@ private def liftRawMintImpl (Req : Type) :
       (OracleComp (unifSpec + ((Req →ₒ Option RawToken) + ThirdPartyOracleSpec))) :=
     ⟨fun q => (unifSpec + ((Req →ₒ Option RawToken) + ThirdPartyOracleSpec)).query (Sum.inr (Sum.inr q))⟩
   hUnif + (hMint + hTp)
+
+private def liftTpToMulti1Impl (Req : Type) :
+    QueryImpl (unifSpec + ((Req →ₒ Option ByteArray) + ThirdPartyOracleSpec))
+      (OracleComp (unifSpec + ((Req →ₒ Option ByteArray) + MultiThirdPartyOracleSpec 1))) :=
+  let hUnif : QueryImpl unifSpec
+      (OracleComp (unifSpec + ((Req →ₒ Option ByteArray) + MultiThirdPartyOracleSpec 1))) :=
+    ⟨fun n => (unifSpec + ((Req →ₒ Option ByteArray) + MultiThirdPartyOracleSpec 1)).query (Sum.inl n)⟩
+  let hMint : QueryImpl (Req →ₒ Option ByteArray)
+      (OracleComp (unifSpec + ((Req →ₒ Option ByteArray) + MultiThirdPartyOracleSpec 1))) :=
+    ⟨fun req => (unifSpec + ((Req →ₒ Option ByteArray) + MultiThirdPartyOracleSpec 1)).query (Sum.inr (Sum.inl req))⟩
+  let hTp : QueryImpl ThirdPartyOracleSpec
+      (OracleComp (unifSpec + ((Req →ₒ Option ByteArray) + MultiThirdPartyOracleSpec 1))) :=
+    ⟨fun q => (unifSpec + ((Req →ₒ Option ByteArray) + MultiThirdPartyOracleSpec 1)).query (Sum.inr (Sum.inr (0, q)))⟩
+  hUnif + (hMint + hTp)
+
+/-- Lift a raw-byte single-issuer adaptive root-minting adversary to `K = 1`. -/
+def liftRawAdaptiveRootAndTpToHet1 (adv : RawBytesAdaptiveRootAndTpAdversary) :
+    RawBytesHetAdaptiveRootAndMultiTpAdversary 1 where
+  main rootPk extPks :=
+    simulateQ (liftTpToMulti1Impl RootMintReq) (adv.main rootPk (extPks 0))
+
+/-- Lift a raw-byte single-issuer adaptive chain-minting adversary to `K = 1`. -/
+def liftRawAdaptiveChainAndTpToHet1 (L : ℕ) (adv : RawBytesAdaptiveChainAndTpAdversary L) :
+    RawBytesHetAdaptiveChainAndMultiTpAdversary L 1 where
+  main rootPk extPks :=
+    simulateQ (liftTpToMulti1Impl (Fin (L + 1) → ByteArray)) (adv.main rootPk (extPks 0))
 
 /-- Lift a raw-byte adaptive root-minting + third-party adversary to `AdaptiveRootAndThirdPartyAdversary`,
     serializing oracle replies via `encodeRawToken` and decoding the final bytes via `decodeRawTokenOrDummy`. -/
@@ -2441,15 +3428,7 @@ private theorem chainKeysOf_mem_sampleKeyVec (samp : ProbComp (ByteArray × Byte
     · exact hu _
     · exact ht q
 
-private theorem decodeRawTokenOrDummy_eq_of_parseToken {ι : Type} {spec : OracleSpec ι}
-    (S : DeterministicSuite spec) (rootPk : PublicKey) (bytes' : ByteArray)
-    (tok' : Token) (allowSealed : Bool) (limits : DecodeLimits)
-    (hparse : Biscuit.parseToken S.toSignatureSuite rootPk bytes' allowSealed limits = .ok tok') :
-    decodeRawTokenOrDummy bytes' limits = tok'.raw := by
-  have ⟨hdec, _, _⟩ := parseToken_verify_sound S rootPk bytes' tok' allowSealed limits hparse
-  simp [decodeRawTokenOrDummy, hdec]
-
-/-! ### 7a. Theorem 2 & Theorem 2b: Unbounded Adaptive Root Minting (+ Third-Party) -/
+/-! ### 8a. Theorem 2 & Theorem 2b: Unbounded Adaptive Root Minting (+ Third-Party) -/
 
 /-- Raw-byte winning condition for Model 1 authorization escalation: `bytes'` passes
     `Biscuit.parseToken → Authorizer.addToken → Authorizer.authorize = .allow idx` without
@@ -2465,24 +3444,20 @@ noncomputable def rawBytesAdaptiveRootAndTpAuthWin (S : DeterministicSuite unifS
     auth'.authorize = .allow idx ∧
     noQueriedSuffixExt 0 ⟨extAlg, extPk⟩ tpQueried tok'.raw)
 
-/-- Advantage in the raw-byte unbounded adaptive root-minting + third-party authorization experiment. -/
+/-- Advantage in the raw-byte unbounded adaptive root-minting + third-party authorization
+    experiment (realized via the `K = 1` heterogeneous multi-issuer transcript). -/
 noncomputable def rawBytesAdaptiveRootAndTpAuthAdvantage (S : DeterministicSuite unifSpec)
     (alg extAlg : Algorithm) (auth0 : ByteArray → Authorizer)
     (allowSealed : Bool) (decodeLimits : DecodeLimits)
     (admissibleMint : ByteArray → Bool) (admissible3P : ByteArray × Signature → Bool)
     (adv : RawBytesAdaptiveRootAndTpAdversary) : ℝ≥0∞ :=
-  ProbCompRuntime.probComp.evalDist (do
-    let t ← adaptiveRootMintAndTpTranscriptGen S alg extAlg admissibleMint admissible3P
-      (fun r e => simulateQ (liftRawMintImpl RootMintReq) (adv.main r e))
-    pure (rawBytesAdaptiveRootAndTpAuthWin S alg extAlg auth0 allowSealed decodeLimits
-      t.1 t.2.1 t.2.2.2.1 t.2.2.2.2)) {true}
+  rawBytesHetAdaptiveRootMultiTpAuthAdvantage S alg (fun _ : Fin 1 => extAlg)
+    (fun extPks => auth0 (extPks 0)) allowSealed decodeLimits
+    admissibleMint (fun _ => admissible3P) (liftRawAdaptiveRootAndTpToHet1 adv)
 
-/-- **Theorem 2 — Adaptive Root Minting + Third-Party End-to-End Unforgeability (tight `1× + 1×`)**:
-    Against unbounded adaptive minting of denied authority tokens (returned as serialized wire bytes)
-    and a guarded third-party oracle for `⟨extAlg, extPk⟩`, where `auth0 extPk` may freely declare
-    `trusting authority` and `trusting {extPk}`, escalating any token to `.allow idx` without a
-    legally-queried `extPk` block on its suffix reduces tightly (`1× + 1×`) to EUF-CMA under
-    `rootPk` and `extPk`. -/
+/-- **Theorem 2 — Adaptive Root Minting + Third-Party End-to-End Unforgeability (Zero `NoSublist`, tight `1× + 1×`)**:
+    Single-issuer (`K = 1`) corollary of `biscuit_het_adaptive_root_mint_multi_tp_end_to_end_unforgeable`,
+    with zero `NoSublist` hypotheses. -/
 theorem biscuit_adaptive_root_mint_end_to_end_unforgeable
     (S : DeterministicSuite unifSpec) (alg extAlg : Algorithm)
     (auth0 : ByteArray → Authorizer) (allowSealed : Bool) (decodeLimits : DecodeLimits)
@@ -2496,75 +3471,29 @@ theorem biscuit_adaptive_root_mint_end_to_end_unforgeable
         FfiSymsOk authHonest.symbols (auth0 extPk).ffi ∧
         ∀ idx, authHonest.authorize ≠ .allow idx)
     (hadm3P : ∀ d ps, admissible3P (d, ps) = true →
-      NoSublist (tagPrefixList "PREVSIG") d.data.toList ∧
       ∃ blk, decodeBlock d decodeLimits = .ok blk)
     (hcap : ∀ extPk, StepCapOk (auth0 extPk).limits.maxSteps 0)
     (adv : RawBytesAdaptiveRootAndTpAdversary) :
     rawBytesAdaptiveRootAndTpAuthAdvantage S alg extAlg auth0 allowSealed decodeLimits
         admissibleMint admissible3P adv ≤
       SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
-        (adaptiveRootMintReduction S alg extAlg admissibleMint admissible3P
-          (liftRawAdaptiveRootAndTpAdv decodeLimits adv)) +
+        (hetAdaptiveRootMintReduction S alg (fun _ : Fin 1 => extAlg)
+          admissibleMint (fun _ => admissible3P)
+          (liftRawHetAdaptiveRootAndMultiTpAdv decodeLimits
+            (liftRawAdaptiveRootAndTpToHet1 adv))) +
       SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
-        (adaptiveRootTpReduction S alg extAlg admissibleMint admissible3P
-          (liftRawAdaptiveRootAndTpAdv decodeLimits adv)) := by
-  let runRaw := fun r e => simulateQ (liftRawMintImpl RootMintReq) (adv.main r e)
-  have hStep :
-      rawBytesAdaptiveRootAndTpAuthAdvantage S alg extAlg auth0 allowSealed decodeLimits
-          admissibleMint admissible3P adv ≤
-        ProbCompRuntime.probComp.evalDist (do
-          let t ← adaptiveRootMintAndTpTranscript S alg extAlg admissibleMint admissible3P
-            (liftRawAdaptiveRootAndTpAdv decodeLimits adv)
-          pure (adaptiveRootMintAndTpWin S alg extAlg t.1 t.2.1 t.2.2.1 t.2.2.2.1 t.2.2.2.2)) {true} := by
-    rw [rawBytesAdaptiveRootAndTpAuthAdvantage,
-      show liftRawAdaptiveRootAndTpAdv decodeLimits adv =
-        ⟨fun r e => (fun bs => decodeRawTokenOrDummy bs decodeLimits) <$> runRaw r e⟩ from rfl,
-      adaptiveRootMintAndTpTranscript_map_gen]
-    simp only [map_eq_bind_pure_comp, Function.comp_def, bind_assoc, pure_bind,
-      ProbCompRuntime.probComp_evalDist]
-    refine evalDist_bind_pure_bool_le _ _ _ ?_
-    rintro ⟨rootPk, extPk, mintedAuth, tpQueried, bytes'⟩ hsupp hwin
-    rw [rawBytesAdaptiveRootAndTpAuthWin, decide_eq_true_eq] at hwin
-    obtain ⟨tok', auth', idx, hparse, hadd, hallow, hnoQ⟩ := hwin
-    have hrawEq := decodeRawTokenOrDummy_eq_of_parseToken S ⟨alg, rootPk⟩ bytes' tok' allowSealed decodeLimits hparse
-    rw [hrawEq, adaptiveRootMintAndTpWin, decide_eq_true_eq]
-    obtain ⟨hMintAdm, hTpAdm⟩ := adaptiveRootMintAndTpTranscriptGen_support_inv
-      S alg extAlg admissibleMint admissible3P runRaw hsupp
-    obtain ⟨_, hvalid, _⟩ := parseToken_verify_sound S ⟨alg, rootPk⟩ bytes' tok' allowSealed decodeLimits hparse
-    have hverTrue : verifyChain S.toSignatureSuite ⟨alg, rootPk⟩ tok'.raw true = .ok () :=
-      verifyChain_allowSealed_true S ⟨alg, rootPk⟩ tok'.raw allowSealed
-        ((verifyChain_ok_iff S ⟨alg, rootPk⟩ tok'.raw allowSealed).mpr hvalid)
-    obtain ⟨_, hdecTok⟩ := parseToken_blocks_decode S ⟨alg, rootPk⟩ bytes' tok' allowSealed decodeLimits hparse
-    by_cases hmem : tok'.raw.authority.block ∈ mintedAuth
-    · right
-      obtain ⟨authBlk, authHonest, hdecAuth, hloadAuth, hres, hpkIn, hffi, hdeny⟩ :=
-        hadmMint extPk tok'.raw.authority.block (hMintAdm _ hmem)
-      have hloadPref : loadPrefixBlocks (auth0 extPk) [authBlk] = .ok authHonest := by
-        rw [loadPrefixBlocks_singleton_eq]; exact hloadAuth
-      rcases parseToken_same_prefix_implies_honest_allow_or_suffix_extKey S ⟨alg, rootPk⟩ 0
-          (fun _ => tok'.raw.authority.block) [authBlk] [⟨extAlg, extPk⟩]
-          (auth0 extPk) authHonest allowSealed decodeLimits bytes' tok' auth' idx rfl
-          (fun _ => by simp; exact hdecAuth)
-          hloadPref (hcap extPk) hres hpkIn hffi hparse (Nat.zero_le _)
-          (fun k => ⟨by simp [blockAt], by simp [blockAt, hvalid.1.2]⟩)
-          hadd hallow with hall | ⟨m, hmPos, hmLe, ext, hext, hpkMem⟩
-      · exact absurd hall (hdeny idx)
-      · have hpkEq : ext.publicKey = ⟨extAlg, extPk⟩ := by simpa using hpkMem
-        have hps : prevSigAt tok'.raw m = some (blockAt tok'.raw (m - 1)).signature := by
-          have hsucc : m = (m - 1) + 1 := by omega
-          conv_lhs => rw [hsucc]
-          exact prevSigAt_succ tok'.raw (m - 1)
-        refine ⟨hverTrue, ?_, m, by omega, hmLe, ext, (blockAt tok'.raw (m - 1)).signature,
-          hext, hpkEq, hps, hnoQ m hmPos hmLe ext _ hext hpkEq hps⟩
-        intro q hq
-        obtain ⟨hns, blkQ, hdecQ⟩ := hadm3P q.1 q.2 (hTpAdm q hq)
-        exact ⟨hns, fun i _ hile _ _ _ rest =>
-          decodeBlock_not_append_zero q.1 (blockAt tok'.raw i).block
-            decodeLimits decodeLimits blkQ _ hdecQ (hdecTok i hile) rest⟩
-    · left
-      exact ⟨hverTrue, decodeBlock_first_byte_ne_zero _ _ _ (hdecTok 0 (Nat.zero_le _)), hmem⟩
-  exact hStep.trans (adaptive_root_mint_and_tp_unforgeable S alg extAlg admissibleMint admissible3P
-    (liftRawAdaptiveRootAndTpAdv decodeLimits adv))
+        (hetAdaptiveRootMultiTpReduction S alg (fun _ : Fin 1 => extAlg)
+          admissibleMint (fun _ => admissible3P)
+          (liftRawHetAdaptiveRootAndMultiTpAdv decodeLimits
+            (liftRawAdaptiveRootAndTpToHet1 adv)) 0) := by
+  have h := biscuit_het_adaptive_root_mint_multi_tp_end_to_end_unforgeable
+    S alg (fun _ : Fin 1 => extAlg) (fun extPks => auth0 (extPks 0)) allowSealed decodeLimits
+    admissibleMint (fun _ => admissible3P)
+    (fun extPks authData hadm => by
+      simpa [allowedPksOf] using hadmMint (extPks 0) authData hadm)
+    (fun _ d ps hadm => hadm3P d ps hadm)
+    (fun extPks => hcap (extPks 0)) (liftRawAdaptiveRootAndTpToHet1 adv)
+  rwa [Fin.sum_univ_one] at h
 
 /-- Advantage in the raw-byte unbounded adaptive root-minting experiment (no `.publicKey` scopes). -/
 noncomputable def rawBytesAdaptiveRootNoTpAuthAdvantage (S : DeterministicSuite unifSpec)
@@ -2674,21 +3603,16 @@ noncomputable def rawBytesUnifiedMultiblockAuthAdvantage (S : DeterministicSuite
     (admissibleChain : (Fin (L + 1) → ByteArray) → Bool)
     (admissible3P : ByteArray × Signature → Bool)
     (adv : RawBytesAdaptiveChainAndTpAdversary L) : ℝ≥0∞ :=
-  ProbCompRuntime.probComp.evalDist (do
-    let t ← adaptiveChainMintAndTpTranscriptGen S alg extAlg L Q admissibleChain admissible3P
-      (fun r e => simulateQ (liftRawMintImpl (Fin (L + 1) → ByteArray)) (adv.main r e))
-    pure (rawBytesUnifiedMultiblockAuthWin S alg extAlg L auth0 allowSealed decodeLimits
-      (t.1 ⟨0, by omega⟩).1 t.2.2.1 t.2.2.2.2.1 t.2.2.2.2.2)) {true}
+  rawBytesHetUnifiedMultiblockMultiTpAuthAdvantage S (fun _ : Fin (L + 2) => alg)
+    (fun _ : Fin 1 => extAlg) Q (fun extPks => auth0 (extPks 0)) allowSealed decodeLimits
+    admissibleChain (fun _ => admissible3P) (liftRawAdaptiveChainAndTpToHet1 L adv)
 
-/-- **Theorem 3 — Master Unified End-to-End Authorization Unforgeability**:
-    Simultaneously combines over serialized raw wire bytes
-    (`Biscuit.parseToken → Authorizer.addToken → Authorizer.authorize`):
-    1. `Q`-query adaptive `(L + 1)`-block chain minting with exposed `.nextSecret` tail keys,
-    2. simultaneous guarded third-party signing oracle for `⟨extAlg, extPk⟩`,
-    3. arbitrary `trusting authority`, `trusting previous` (across `0 .. L`), and
-       `trusting {extPk}` scopes across `auth0 extPk` and blocks `0 .. L`,
-    with no `AuthorizerAuthorityScoped`, no `\0ALGORITHM` restriction on block `0`, and no
-    `NoSublist` hypothesis on adversarial blocks or signatures. -/
+/-- **Theorem 3 — Master Unified End-to-End Authorization Unforgeability (Zero `NoSublist`)**:
+    Homogeneous single-issuer (`K = 1`) corollary of
+    `biscuit_het_unified_multiblock_multi_tp_end_to_end_unforgeable`, combining `Q`-query adaptive
+    `(L + 1)`-block chain minting with exposed `.nextSecret` tail keys, a guarded third-party
+    oracle for `⟨extAlg, extPk⟩`, and arbitrary `trusting authority`, `trusting previous`, and
+    `trusting {extPk}` scopes with zero `NoSublist` hypotheses and zero slot-guessing loss. -/
 theorem biscuit_unified_multiblock_oracle_end_to_end_unforgeable
     (S : DeterministicSuite unifSpec) (alg extAlg : Algorithm) (L Q : ℕ)
     (auth0 : ByteArray → Authorizer) (allowSealed : Bool) (decodeLimits : DecodeLimits)
@@ -2699,120 +3623,44 @@ theorem biscuit_unified_multiblock_oracle_end_to_end_unforgeable
       ∃ (prefixBlks : List Protobuf.Block) (authHonest : Authorizer)
         (_ : prefixBlks.length = L + 1),
         (∀ k : Fin (L + 1), decodeBlock (datas k) decodeLimits = .ok (prefixBlks[k.val]'(by omega))) ∧
-        (∀ k : Fin (L + 1), 1 ≤ k.val →
-          NoSublist (tagPrefixList "ALGORITHM") (datas k).data.toList) ∧
         loadPrefixBlocks (auth0 extPk) prefixBlks = .ok authHonest ∧
         AuthorizerResolved authHonest ∧
         AuthorizerPublicKeyScopesIn authHonest [⟨extAlg, extPk⟩] ∧
         FfiSymsOk authHonest.symbols (auth0 extPk).ffi ∧
         ∀ idx, authHonest.authorize ≠ .allow idx)
     (hadm3P : ∀ d ps, admissible3P (d, ps) = true →
-      NoSublist (tagPrefixList "PREVSIG") d.data.toList ∧
       ∃ blk, decodeBlock d decodeLimits = .ok blk)
     (hcap : ∀ extPk, StepCapOk (auth0 extPk).limits.maxSteps 0)
-    (hSignFromSk : ∀ pk sk, S.publicOfSk alg sk = some pk →
-      ∀ msg σ, σ ∈ support ((S.algOf alg).sign pk sk msg) → S.verifyFn alg pk msg σ = true)
+    (hSignFromSk : ∀ alg' pk sk, S.publicOfSk alg' sk = some pk →
+      ∀ msg σ, σ ∈ support ((S.algOf alg').sign pk sk msg) → S.verifyFn alg' pk msg σ = true)
     (adv : RawBytesAdaptiveChainAndTpAdversary L) :
     rawBytesUnifiedMultiblockAuthAdvantage S alg extAlg L Q auth0 allowSealed decodeLimits
         admissibleChain admissible3P adv ≤
-      (1 + Q * L : ℝ≥0∞) *
-        SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
-          (adaptiveChainReduction S alg extAlg L Q admissibleChain admissible3P
-            (liftRawAdaptiveChainAndTpAdv L decodeLimits adv)) +
       SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
-        (adaptiveChainTpReduction S alg extAlg L Q admissibleChain admissible3P
-          (liftRawAdaptiveChainAndTpAdv L decodeLimits adv)) := by
-  let runRaw := fun r e => simulateQ (liftRawMintImpl (Fin (L + 1) → ByteArray)) (adv.main r e)
-  have hStep :
-      rawBytesUnifiedMultiblockAuthAdvantage S alg extAlg L Q auth0 allowSealed decodeLimits
-          admissibleChain admissible3P adv ≤
-        ProbCompRuntime.probComp.evalDist (do
-          let t ← adaptiveChainMintAndTpTranscript S alg extAlg L Q admissibleChain admissible3P
-            (liftRawAdaptiveChainAndTpAdv L decodeLimits adv)
-          pure (adaptiveChainMintAndTpWin S alg extAlg t.1 t.2.1 t.2.2.1 t.2.2.2.1 t.2.2.2.2.1 t.2.2.2.2.2)) {true} := by
-    rw [rawBytesUnifiedMultiblockAuthAdvantage,
-      show liftRawAdaptiveChainAndTpAdv L decodeLimits adv =
-        ⟨fun r e => (fun bs => decodeRawTokenOrDummy bs decodeLimits) <$> runRaw r e⟩ from rfl,
-      adaptiveChainMintAndTpTranscript_map_gen]
-    simp only [map_eq_bind_pure_comp, Function.comp_def, bind_assoc, pure_bind,
-      ProbCompRuntime.probComp_evalDist]
-    refine evalDist_bind_pure_bool_le _ _ _ ?_
-    rintro ⟨unexp, tail, extPk, minted, tpQueried, bytes'⟩ hsupp hwin
-    rw [rawBytesUnifiedMultiblockAuthWin, decide_eq_true_eq] at hwin
-    obtain ⟨tok', auth', idx, hparse, hadd, hallow, hnoQ⟩ := hwin
-    let rootPk : PublicKey := ⟨alg, (unexp ⟨0, by omega⟩).1⟩
-    have hrawEq := decodeRawTokenOrDummy_eq_of_parseToken S rootPk bytes' tok' allowSealed decodeLimits hparse
-    rw [hrawEq, adaptiveChainMintAndTpWin, decide_eq_true_eq]
-    obtain ⟨hUnexp, hTail, hChainAdm, hChainWit, hTpAdm⟩ :=
-      adaptiveChainMintAndTpTranscriptGen_support_inv
-        S alg extAlg L Q admissibleChain admissible3P runRaw hsupp
-    obtain ⟨_, hvalid, _⟩ := parseToken_verify_sound S rootPk bytes' tok' allowSealed decodeLimits hparse
-    have hverTrue : verifyChain S.toSignatureSuite rootPk tok'.raw true = .ok () :=
-      verifyChain_allowSealed_true S rootPk tok'.raw allowSealed
-        ((verifyChain_ok_iff S rootPk tok'.raw allowSealed).mpr hvalid)
-    obtain ⟨_, hdecTok⟩ := parseToken_blocks_decode S rootPk bytes' tok' allowSealed decodeLimits hparse
-    obtain ⟨msg0, hmsg0, _⟩ := hvalid.2.1 0 (Nat.zero_le _)
-    by_cases hmatch0 : ∃ e ∈ minted, msg0 = (e.pairs ⟨0, by omega⟩).1
-    · obtain ⟨e, heM, heMsg0⟩ := hmatch0
-      by_cases hatt : ∃ k : Fin L,
-          chainForgeAt S alg L (chainKeysOf unexp tail e.qIdx) e.pairs tok'.raw k.succ = true
-      · exact .inl ⟨hverTrue, .inr ⟨e, heM, hatt⟩⟩
-      · right
-        have hnoForge : ∀ k : Fin (L + 1),
-            chainForgeAt S alg L (chainKeysOf unexp tail e.qIdx) e.pairs tok'.raw k = false := by
-          intro k
-          refine Fin.cases ?_ ?_ k
-          · cases hk0 : chainForgeAt S alg L (chainKeysOf unexp tail e.qIdx) e.pairs tok'.raw 0 with
-            | false => rfl
-            | true =>
-                rw [chainForgeAt, decide_eq_true_eq] at hk0
-                rcases hk0.2 with ⟨_, _, m', hm', hne⟩ | ⟨heqSz, _⟩
-                · simp only [Fin.val_zero] at hm'; rw [hmsg0] at hm'; cases hm'; exact absurd heMsg0 hne
-                · simp at heqSz
-          · intro k'
-            cases hk' : chainForgeAt S alg L (chainKeysOf unexp tail e.qIdx) e.pairs tok'.raw k'.succ with
-            | false => rfl
-            | true => exact absurd ⟨k', hk'⟩ hatt
-        obtain ⟨prefixBlks, authHonest, hLen, hdecPref, hnoAlg, hloadHonest, hres, hpkIn, hffi, hdeny⟩ :=
-          hadmChain extPk e.datas (hChainAdm e heM)
-        obtain ⟨honTok, hbc⟩ := hChainWit e heM
-        have hKeys := chainKeysOf_mem_sampleKeyVec (S.algOf alg).keygen hUnexp hTail e.qIdx
-        have hKeys0 : (chainKeysOf unexp tail e.qIdx ⟨0, by omega⟩).1 = (unexp ⟨0, by omega⟩).1 := by
-          simp [chainKeysOf]
-        have hver' : verifyChain S.toSignatureSuite
-            ⟨alg, (chainKeysOf unexp tail e.qIdx ⟨0, by omega⟩).1⟩ tok'.raw true = .ok () := by
-          rwa [hKeys0]
-        have hproto : ∀ i ≤ tok'.raw.blocks.size,
-            (blockAt tok'.raw i).block.size = 0 ∨ (blockAt tok'.raw i).block.get! 0 ≠ 0 :=
-          fun i hi => decodeBlock_first_byte_ne_zero _ _ _ (hdecTok i hi)
-        have hnoZeroExt : ∀ k : Fin (L + 1), 1 ≤ k.val → k.val ≤ tok'.raw.blocks.size →
-            ∀ rest, (blockAt tok'.raw k.val).block.data.toList ≠ (e.datas k).data.toList ++ 0 :: rest :=
-          fun k _ hkle rest => decodeBlock_not_append_zero (e.datas k) (blockAt tok'.raw k.val).block
-            decodeLimits decodeLimits _ _ (hdecPref k) (hdecTok k.val hkle) rest
-        obtain ⟨hlen, hpref⟩ := chain_no_forge_extracts_prefix S alg L e.datas
-          (chainKeysOf unexp tail e.qIdx) e.pairs honTok hKeys hbc hSignFromSk tok'.raw
-          hver' hproto hnoAlg hnoZeroExt hnoForge
-        rcases parseToken_same_prefix_implies_honest_allow_or_suffix_extKey S rootPk L e.datas
-            prefixBlks [⟨extAlg, extPk⟩] (auth0 extPk) authHonest allowSealed decodeLimits
-            bytes' tok' auth' idx hLen hdecPref hloadHonest (hcap extPk) hres hpkIn hffi hparse
-            hlen (fun k => ⟨(hpref k).1, (hpref k).2.2⟩) hadd hallow with hall | ⟨m, hmGt, hmLe, ext, hext, hpkMem⟩
-        · exact absurd hall (hdeny idx)
-        · have hpkEq : ext.publicKey = ⟨extAlg, extPk⟩ := by simpa using hpkMem
-          have hps : prevSigAt tok'.raw m = some (blockAt tok'.raw (m - 1)).signature := by
-            have hsucc : m = (m - 1) + 1 := by omega
-            conv_lhs => rw [hsucc]
-            exact prevSigAt_succ tok'.raw (m - 1)
-          refine ⟨hverTrue, ?_, m, by omega, hmLe, ext, (blockAt tok'.raw (m - 1)).signature,
-            hext, hpkEq, hps, hnoQ m hmGt hmLe ext _ hext hpkEq hps⟩
-          intro q hq
-          obtain ⟨hns, blkQ, hdecQ⟩ := hadm3P q.1 q.2 (hTpAdm q hq)
-          exact ⟨hns, fun i _ hile _ _ _ rest =>
-            decodeBlock_not_append_zero q.1 (blockAt tok'.raw i).block
-              decodeLimits decodeLimits blkQ _ hdecQ (hdecTok i hile) rest⟩
-    · left
-      exact ⟨hverTrue, .inl ⟨msg0, hmsg0, fun e heM heq => hmatch0 ⟨e, heM, heq⟩⟩⟩
-  exact hStep.trans (adaptive_multiblock_mint_and_tp_unforgeable S alg extAlg L Q
-    admissibleChain admissible3P hSignFromSk (liftRawAdaptiveChainAndTpAdv L decodeLimits adv))
+        (hetAdaptiveChainRootReduction S (fun _ : Fin (L + 2) => alg) (fun _ : Fin 1 => extAlg) Q
+          admissibleChain (fun _ => admissible3P)
+          (liftRawHetAdaptiveChainAndMultiTpAdv L decodeLimits
+            (liftRawAdaptiveChainAndTpToHet1 L adv))) +
+      ∑ q : Fin Q, ∑ i : Fin L,
+        SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+          (hetAdaptiveChainSlotReduction S (fun _ : Fin (L + 2) => alg) (fun _ : Fin 1 => extAlg) Q
+            admissibleChain (fun _ => admissible3P)
+            (liftRawHetAdaptiveChainAndMultiTpAdv L decodeLimits
+              (liftRawAdaptiveChainAndTpToHet1 L adv)) q i) +
+      SignatureAlg.unforgeableAdvantage ProbCompRuntime.probComp
+        (hetAdaptiveChainMultiTpReduction S (fun _ : Fin (L + 2) => alg) (fun _ : Fin 1 => extAlg) Q
+          admissibleChain (fun _ => admissible3P)
+          (liftRawHetAdaptiveChainAndMultiTpAdv L decodeLimits
+            (liftRawAdaptiveChainAndTpToHet1 L adv)) 0) := by
+  have h := biscuit_het_unified_multiblock_multi_tp_end_to_end_unforgeable
+    S (fun _ : Fin (L + 2) => alg) (fun _ : Fin 1 => extAlg) Q
+    (fun extPks => auth0 (extPks 0)) allowSealed decodeLimits
+    admissibleChain (fun _ => admissible3P)
+    (fun extPks datas hadm => by
+      simpa [allowedPksOf] using hadmChain (extPks 0) datas hadm)
+    (fun _ d ps hadm => hadm3P d ps hadm)
+    (fun extPks => hcap (extPks 0)) hSignFromSk (liftRawAdaptiveChainAndTpToHet1 L adv)
+  rwa [Fin.sum_univ_one] at h
 
 /-- Advantage in the raw-byte `Q`-query adaptive `(L + 1)`-block chain-minting experiment
     (no `.publicKey` scopes). -/
@@ -2843,8 +3691,6 @@ theorem biscuit_adaptive_multiblock_no_tp_end_to_end_unforgeable
       ∃ (prefixBlks : List Protobuf.Block) (authHonest : Authorizer)
         (_ : prefixBlks.length = L + 1),
         (∀ k : Fin (L + 1), decodeBlock (datas k) decodeLimits = .ok (prefixBlks[k.val]'(by omega))) ∧
-        (∀ k : Fin (L + 1), 1 ≤ k.val →
-          NoSublist (tagPrefixList "ALGORITHM") (datas k).data.toList) ∧
         loadPrefixBlocks auth0 prefixBlks = .ok authHonest ∧
         AuthorizerResolved authHonest ∧
         AuthorizerNoPublicKeyScopes authHonest ∧
@@ -2914,7 +3760,7 @@ theorem biscuit_adaptive_multiblock_no_tp_end_to_end_unforgeable
             cases hk' : chainForgeAt S alg L (chainKeysOf unexp tail e.qIdx) e.pairs tok'.raw k'.succ with
             | false => rfl
             | true => exact absurd ⟨k', hk'⟩ hatt
-        obtain ⟨prefixBlks, authHonest, hLen, hdecPref, hnoAlg, hloadHonest, hres, hnoPk, hffi, hdeny⟩ :=
+        obtain ⟨prefixBlks, authHonest, hLen, hdecPref, hloadHonest, hres, hnoPk, hffi, hdeny⟩ :=
           hadmChain e.datas (hChainAdm e heM)
         obtain ⟨honTok, hbc⟩ := hChainWit e heM
         have hKeys := chainKeysOf_mem_sampleKeyVec (S.algOf alg).keygen hUnexp hTail e.qIdx
@@ -2926,13 +3772,17 @@ theorem biscuit_adaptive_multiblock_no_tp_end_to_end_unforgeable
         have hproto : ∀ i ≤ tok'.raw.blocks.size,
             (blockAt tok'.raw i).block.size = 0 ∨ (blockAt tok'.raw i).block.get! 0 ≠ 0 :=
           fun i hi => decodeBlock_first_byte_ne_zero _ _ _ (hdecTok i hi)
-        have hnoZeroExt : ∀ k : Fin (L + 1), 1 ≤ k.val → k.val ≤ tok'.raw.blocks.size →
+        have h₁₂ : ∀ k : Fin (L + 1), 1 ≤ k.val → k.val ≤ tok'.raw.blocks.size →
             ∀ rest, (blockAt tok'.raw k.val).block.data.toList ≠ (e.datas k).data.toList ++ 0 :: rest :=
           fun k _ hkle rest => decodeBlock_not_append_zero (e.datas k) (blockAt tok'.raw k.val).block
             decodeLimits decodeLimits _ _ (hdecPref k) (hdecTok k.val hkle) rest
-        obtain ⟨hlen, hpref⟩ := chain_no_forge_extracts_prefix S alg L e.datas
+        have h₂₁ : ∀ k : Fin (L + 1), 1 ≤ k.val → k.val ≤ tok'.raw.blocks.size →
+            ∀ rest, (e.datas k).data.toList ≠ (blockAt tok'.raw k.val).block.data.toList ++ 0 :: rest :=
+          fun k _ hkle rest => decodeBlock_not_append_zero (blockAt tok'.raw k.val).block (e.datas k)
+            decodeLimits decodeLimits _ _ (hdecTok k.val hkle) (hdecPref k) rest
+        obtain ⟨hlen, hpref⟩ := chain_no_forge_extracts_prefix_uncond S alg L e.datas
           (chainKeysOf unexp tail e.qIdx) e.pairs honTok hKeys hbc hSignFromSk tok'.raw
-          hver' hproto hnoAlg hnoZeroExt hnoForge
+          hver' hproto h₁₂ h₂₁ hnoForge
         exact absurd
           (parseToken_same_prefix_implies_honest_allow S rootPk L e.datas prefixBlks auth0
             authHonest allowSealed decodeLimits bytes' tok' auth' idx hLen hdecPref hloadHonest
