@@ -382,6 +382,22 @@ private def liftCrypto {m : Type → Type} [Monad m] {α : Type}
     | .ok a    => pure (.ok a)
     | .error e => pure (.error (.crypto e)))
 
+/-- Stamp the effective block version and validate version, AST, and symbol/public-key
+    references for a newly constructed block. -/
+def finalizeBuiltBlock (blockIdx : Nat) (isThirdParty : Bool) (tokenSt : SymbolTable)
+    (blk0 : Protobuf.Block) (version : Option UInt32) :
+    Except AuthError (Protobuf.Block × SymbolTable) := do
+  let effVer := version.getD (minVersionForBlock isThirdParty blk0)
+  let blk := { blk0 with version := some effVer }
+  validateBlockVersion blockIdx isThirdParty blk
+  validateBlockAst blockIdx blk
+  let (nextTokenSt, blockSt) ← match tokenSt.forBlock isThirdParty blk.symbols blk.publicKeys with
+    | .ok pair => pure pair
+    | .error e => throw (.symbol e)
+  if let .error e := validateBlockSymbols blockSt blk then
+    throw (.symbol e)
+  pure (blk, nextTokenSt)
+
 /-- Create a fresh single-block Biscuit token from Datalog source code. -/
 def createToken {m : Type → Type} [Monad m] (suite : SignatureSuite m)
     (rootSk : SecretKey) (authorityCode : String)
@@ -403,12 +419,9 @@ def createToken {m : Type → Type} [Monad m] (suite : SignatureSuite m)
       scope := parsed.scopes
       publicKeys := parsed.symbols.publicKeys
     }
-    let effVer := version.getD (minVersionForBlock false blk0)
-    let blk := { blk0 with version := some effVer }
-    validateBlockVersion 0 false blk
-    validateBlockAst 0 blk
+    let (blk, nextTokenSt) ← finalizeBuiltBlock 0 false SymbolTable.empty blk0 version
     let raw ← liftCrypto (createAuthority suite rootSk (encodeBlock blk) nextAlg sigVersion rootKeyId)
-    pure { raw, rootAlg := some rootSk.algorithm, symbols := parsed.symbols, blocks := #[blk] }
+    pure { raw, rootAlg := some rootSk.algorithm, symbols := nextTokenSt, blocks := #[blk] }
 
 /-- Offline-attenuate an unsealed token by appending a new first-party block from Datalog source. -/
 def attenuateToken {m : Type → Type} [Monad m] (suite : SignatureSuite m)
@@ -435,15 +448,12 @@ def attenuateToken {m : Type → Type} [Monad m] (suite : SignatureSuite m)
       scope := parsed.scopes
       publicKeys := parsed.symbols.splitPublicKeysFrom pkOff
     }
-    let effVer := version.getD (minVersionForBlock false blk0)
-    let blk := { blk0 with version := some effVer }
-    validateBlockVersion tok.blocks.size false blk
-    validateBlockAst tok.blocks.size blk
+    let (blk, nextTokenSt) ← finalizeBuiltBlock tok.blocks.size false tok.symbols blk0 version
     let raw' ← liftCrypto (appendBlock suite tok.raw (encodeBlock blk) nextAlg sigVersion)
     pure {
       raw := raw'
       rootAlg := tok.rootAlg
-      symbols := parsed.symbols
+      symbols := nextTokenSt
       blocks := tok.blocks.push blk
     }
 
@@ -472,10 +482,7 @@ def createThirdPartyBlock {m : Type → Type} [Monad m] (suite : SignatureSuite 
       scope := parsed.scopes
       publicKeys := parsed.symbols.publicKeys
     }
-    let effVer := version.getD (minVersionForBlock true blk0)
-    let blk := { blk0 with version := some effVer }
-    validateBlockVersion 1 true blk
-    validateBlockAst 1 blk
+    let (blk, _) ← finalizeBuiltBlock 1 true SymbolTable.empty blk0 version
     liftCrypto (Crypto.createThirdPartyBlock suite req externalSk (encodeBlock blk))
 
 /-- Verify and append a signed third-party block without mutating the token's first-party symbol table. -/

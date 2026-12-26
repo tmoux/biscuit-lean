@@ -556,6 +556,16 @@ private def testRegressions : IO Unit := do
   let req0 ← expectOk "reg 3p req" (createThirdPartyRequest tok0) (fmtAuthErr {})
   assertTrue "createThirdPartyBlock rejects v4"
     ((← createThirdPartyBlock suite req0 extKp.secretKey "b(1);" (version := some 4)) |>.isOk |>.not)
+  let badSymParams : Params := { terms := #[("bad", .term (.string 999999))] }
+  assertTrue "createToken rejects unknown symbol ref"
+    (match ← createToken suite rootKp.secretKey "f({bad});" (params := badSymParams) with
+     | .error (.symbol (.unknownSymbol 999999)) => true | _ => false)
+  assertTrue "attenuateToken rejects unknown symbol ref"
+    (match ← attenuateToken suite tok0 "f({bad});" (params := badSymParams) with
+     | .error (.symbol (.unknownSymbol 999999)) => true | _ => false)
+  assertTrue "createThirdPartyBlock rejects unknown symbol ref"
+    (match ← createThirdPartyBlock suite req0 extKp.secretKey "f({bad});" (params := badSymParams) with
+     | .error (.symbol (.unknownSymbol 999999)) => true | _ => false)
   -- Snapshot rejects duplicate/default-overlapping symbols and authorizer `previous` scope
   let badSnapDup : Protobuf.AuthorizerSnapshot := {
     Authorizer.empty.toSnapshot with
