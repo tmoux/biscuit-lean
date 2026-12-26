@@ -31,7 +31,37 @@ inductive Term where
   | null
   | array    (elems : Array Term)
   | map      (entries : Array (MapKey × Term))
-  deriving BEq
+
+mutual
+  def beqTerm (a b : Term) : Bool :=
+    match a, b with
+    | .variable x,      .variable y      => x == y
+    | .integer x,       .integer y       => x == y
+    | .string x,        .string y        => x == y
+    | .date x,          .date y          => x == y
+    | .bytes x,         .bytes y         => x == y
+    | .bool x,          .bool y          => x == y
+    | .set (.mk xs),    .set (.mk ys)    => beqTermList xs ys
+    | .null,            .null            => true
+    | .array (.mk xs),  .array (.mk ys)  => beqTermList xs ys
+    | .map (.mk xs),    .map (.mk ys)    => beqMapEntryList xs ys
+    | _,                _                => false
+  termination_by sizeOf a
+
+  def beqTermList : List Term → List Term → Bool
+    | [], [] => true
+    | x :: xs, y :: ys => beqTerm x y && beqTermList xs ys
+    | _, _ => false
+  termination_by l => sizeOf l
+
+  def beqMapEntryList : List (MapKey × Term) → List (MapKey × Term) → Bool
+    | [], [] => true
+    | (kx, vx) :: xs, (ky, vy) :: ys => (kx == ky) && beqTerm vx vy && beqMapEntryList xs ys
+    | _, _ => false
+  termination_by l => sizeOf l
+end
+
+instance : BEq Term := ⟨beqTerm⟩
 
 /-- Predicate (`Predicate` in `schema.proto`). -/
 structure Predicate where
@@ -389,7 +419,7 @@ mutual
   termination_by l => sizeOf l
 end
 
-private def hasDuplicateMapKeys (entries : Array (MapKey × Term)) : Bool :=
+def hasDuplicateMapKeys (entries : Array (MapKey × Term)) : Bool :=
   go 0 #[]
 where
   go (i : Nat) (seen : Array MapKey) : Bool :=

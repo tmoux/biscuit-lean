@@ -2767,7 +2767,7 @@ private theorem runSingleRule_canonical (cur : World) (sr : ScopedRule) (trusted
         cases hmem)
     pend out s s' hp h
 
-private theorem runSingleRule_derived_ok (hmap : MapValidateNodup) (numBlocks : Nat)
+private theorem runSingleRule_derived_ok (numBlocks : Nat)
     (cur : World) (sr : ScopedRule) (trusted : TrustedOrigins)
     (st : SymbolTable) (limits : RunLimits) (ffi : FfiTable)
     (hcur : ∀ tf ∈ cur.facts.toList,
@@ -2814,7 +2814,7 @@ private theorem runSingleRule_derived_ok (hmap : MapValidateNodup) (numBlocks : 
         exact ((mem_unionOrigins_iff (.block k) o tf.origins).mp hk).elim (ho k) (horig k))
     (by simp) (by simp)
     (fun b o f hb ho hi =>
-      ⟨instantiateHead_validate hmap sr.rule.head b f (rule_validate_head_ok hsr_val)
+      ⟨instantiateHead_validate sr.rule.head b f (rule_validate_head_ok hsr_val)
           (fun x hx => ⟨(hb x hx).1, (hb x hx).2.1⟩) hi,
        fun k hk =>
           ((mem_insertOrigin_iff sr.origin (.block k) o).mp hk).elim
@@ -2834,7 +2834,7 @@ theorem runRules_convergence_props (w0 w1 : World) (rules : Array ScopedRule)
     (∀ tf ∈ w1.facts.toList, tf ∉ w0.facts.toList →
       World.canonicalizeTaggedFact tf = tf ∧
       tf.origins.isEmpty = false) ∧
-    (MapValidateNodup → ∀ (numBlocks : Nat),
+    (∀ (numBlocks : Nat),
       (∀ tf ∈ w0.facts.toList,
         tf.fact.validate = .ok () ∧
         (∀ k, .block k ∈ tf.origins.toList → k < numBlocks) ∧
@@ -2858,7 +2858,7 @@ theorem runRules_convergence_props (w0 w1 : World) (rules : Array ScopedRule)
     · simp only [hempty, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hrun
       subst hrun
       exact ⟨.inr ⟨hempty, rfl, Nat.le_of_not_lt hmax⟩, fun _ h => h,
-             fun _ h1 h0 => absurd h1 h0, fun _ _ hbase _ => hbase⟩
+             fun _ h1 h0 => absurd h1 h0, fun _ hbase _ => hbase⟩
     · simp only [hempty, Bool.false_eq_true, ↓reduceIte] at hrun
       let rr := rules.map fun sr =>
         (sr, resolveTrustedOrigins sr.origin sr.rule.scopes sr.blockScopes st.publicKeys extKeys)
@@ -2872,7 +2872,7 @@ theorem runRules_convergence_props (w0 w1 : World) (rules : Array ScopedRule)
           (∀ tf ∈ w0.facts.toList, tf ∈ w1.facts.toList) ∧
           (∀ tf ∈ w1.facts.toList, tf ∉ w0.facts.toList →
             World.canonicalizeTaggedFact tf = tf ∧ tf.origins.isEmpty = false) ∧
-          (MapValidateNodup → ∀ (numBlocks : Nat),
+          (∀ (numBlocks : Nat),
             (∀ tf ∈ cur.facts.toList,
               tf.fact.validate = .ok () ∧
               (∀ k, .block k ∈ tf.origins.toList → k < numBlocks) ∧
@@ -2924,7 +2924,7 @@ theorem runRules_convergence_props (w0 w1 : World) (rules : Array ScopedRule)
                         (World.canonicalizeTaggedFact tf = tf ∧ tf.origins.isEmpty = false) := by
                       intro tf htf; rw [Array.toList_append, List.mem_append] at htf
                       exact htf.elim (hcan tf) (fun hn => .inr (hnew_can tf hn))
-                    have hnext_ok : ∀ (hmap : MapValidateNodup) (numBlocks : Nat),
+                    have hnext_ok : ∀ (numBlocks : Nat),
                         (∀ tf ∈ cur.facts.toList,
                           tf.fact.validate = .ok () ∧
                           (∀ k, .block k ∈ tf.origins.toList → k < numBlocks) ∧
@@ -2940,7 +2940,7 @@ theorem runRules_convergence_props (w0 w1 : World) (rules : Array ScopedRule)
                           (∀ k, .block k ∈ tf.origins.toList → k < numBlocks) ∧
                           SymOk st tf.fact.predicate.name ∧
                           FactSymsOk st tf.fact := by
-                      intro hmap numBlocks hcur_ok hrules_ok tf htf
+                      intro numBlocks hcur_ok hrules_ok tf htf
                       have hnew_ok := foldlM_runSingleRule_inv cur st limits ffi
                         (fun t =>
                           t.fact.validate = .ok () ∧
@@ -2952,7 +2952,7 @@ theorem runRules_convergence_props (w0 w1 : World) (rules : Array ScopedRule)
                           simp only [rr, Array.toList_map, List.mem_map] at hp
                           rcases hp with ⟨sr, hsr, rfl⟩
                           obtain ⟨hval, horig, hpred, hsyms⟩ := hrules_ok sr hsr
-                          exact runSingleRule_derived_ok hmap numBlocks cur sr _ st limits ffi
+                          exact runSingleRule_derived_ok numBlocks cur sr _ st limits ffi
                             hcur_ok hval horig hpred hsyms a a' sc sc' ha hstep)
                         (by simp) hf
                       rw [Array.toList_append, List.mem_append] at htf
@@ -2968,8 +2968,8 @@ theorem runRules_convergence_props (w0 w1 : World) (rules : Array ScopedRule)
                       have ⟨hp1, hp2, hp3, hp4⟩ := ih
                         { facts := cur.facts ++ newFacts, iterations := cur.iterations + 1, steps := sf }
                         (by dsimp only; omega) hnext_sub hnext_can h
-                      exact ⟨hp1, hp2, hp3, fun hmap numBlocks hcur_ok hrules_ok =>
-                        hp4 hmap numBlocks (hnext_ok hmap numBlocks hcur_ok hrules_ok) hrules_ok⟩
+                      exact ⟨hp1, hp2, hp3, fun numBlocks hcur_ok hrules_ok =>
+                        hp4 numBlocks (hnext_ok numBlocks hcur_ok hrules_ok) hrules_ok⟩
       by_cases hge : w0.iterations >= limits.maxIterations
       · simp [hge, World.runRules.iterate] at hrun
       · have hle : w0.iterations ≤ limits.maxIterations :=

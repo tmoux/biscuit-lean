@@ -84,6 +84,108 @@ instance : LawfulBEq Origin where
   eq_of_beq {a b} h := by cases a <;> cases b <;> simp [BEq.beq, instBEqOrigin.beq] at h ⊢; exact h
   rfl {a} := by cases a <;> simp [BEq.beq, instBEqOrigin.beq]
 
+-- Kept private to avoid colliding with `BiscuitProofs/Crypto/VerifySpec.lean`'s global instance.
+private theorem byteArray_beq_eq_iff (a b : ByteArray) : (a == b) = true ↔ a = b := by
+  cases a; cases b
+  constructor
+  · intro h; exact congrArg ByteArray.mk (eq_of_beq (a := _) (b := _) h)
+  · intro h; cases h; exact beq_self_eq_true (a := _)
+
+instance : LawfulBEq MapKey where
+  eq_of_beq {a b} h := by cases a <;> cases b <;> simp [BEq.beq, instBEqMapKey.beq] at h ⊢ <;> exact h
+  rfl {a} := by cases a <;> simp [BEq.beq, instBEqMapKey.beq]
+
+mutual
+  private theorem beqTerm_eq_true_iff (a b : Term) : beqTerm a b = true ↔ a = b := by
+    cases a with
+    | «variable» x => cases b <;> simp [beqTerm]
+    | integer x    => cases b <;> simp [beqTerm]
+    | string x     => cases b <;> simp [beqTerm]
+    | date x       => cases b <;> simp [beqTerm]
+    | bytes x      =>
+        cases b with
+        | bytes y =>
+            unfold beqTerm
+            exact (byteArray_beq_eq_iff x y).trans ⟨congrArg Term.bytes, Term.bytes.inj⟩
+        | _ => simp [beqTerm]
+    | bool x       => cases b <;> simp [beqTerm]
+    | set elemsA   =>
+        cases elemsA with | mk xs =>
+        cases b with
+        | set elemsB =>
+            cases elemsB with | mk ys =>
+            simpa [beqTerm] using beqTermList_eq_true_iff xs ys
+        | _ => simp [beqTerm]
+    | null         => cases b <;> simp [beqTerm]
+    | array elemsA =>
+        cases elemsA with | mk xs =>
+        cases b with
+        | array elemsB =>
+            cases elemsB with | mk ys =>
+            simpa [beqTerm] using beqTermList_eq_true_iff xs ys
+        | _ => simp [beqTerm]
+    | map entriesA =>
+        cases entriesA with | mk xs =>
+        cases b with
+        | map entriesB =>
+            cases entriesB with | mk ys =>
+            simpa [beqTerm] using beqMapEntryList_eq_true_iff xs ys
+        | _ => simp [beqTerm]
+  termination_by sizeOf a
+
+  private theorem beqTermList_eq_true_iff : ∀ (xs ys : List Term), beqTermList xs ys = true ↔ xs = ys
+    | [], [] => by simp [beqTermList]
+    | x :: xs, y :: ys => by
+        simp [beqTermList, beqTerm_eq_true_iff x y, beqTermList_eq_true_iff xs ys]
+    | [], _ :: _ | _ :: _, [] => by simp [beqTermList]
+  termination_by xs _ => sizeOf xs
+
+  private theorem beqMapEntryList_eq_true_iff :
+      ∀ (xs ys : List (MapKey × Term)), beqMapEntryList xs ys = true ↔ xs = ys
+    | [], [] => by simp [beqMapEntryList]
+    | (kx, vx) :: xs, (ky, vy) :: ys => by
+        simp [beqMapEntryList, beqTerm_eq_true_iff vx vy, beqMapEntryList_eq_true_iff xs ys, and_assoc]
+    | [], _ :: _ | _ :: _, [] => by simp [beqMapEntryList]
+  termination_by xs _ => sizeOf xs
+end
+
+instance : LawfulBEq Term where
+  eq_of_beq {a b} h := (beqTerm_eq_true_iff a b).mp h
+  rfl {a} := (beqTerm_eq_true_iff a a).mpr rfl
+
+instance : LawfulBEq Predicate where
+  eq_of_beq {a b} h := by
+    cases a with | mk n1 t1 =>
+    cases b with | mk n2 t2 =>
+    change (n1 == n2 && t1 == t2) = true at h
+    rw [Bool.and_eq_true, beq_iff_eq, beq_iff_eq] at h
+    rcases h with ⟨rfl, rfl⟩; rfl
+  rfl {a} := by
+    cases a with | mk n t =>
+    change (n == n && t == t) = true
+    simp
+
+instance : LawfulBEq Fact where
+  eq_of_beq {a b} h := by
+    cases a with | mk p1 =>
+    cases b with | mk p2 =>
+    exact congrArg Fact.mk (eq_of_beq (a := p1) (b := p2) h)
+  rfl {a} := by
+    cases a with | mk p =>
+    exact beq_self_eq_true (a := p)
+
+instance : LawfulBEq TaggedFact where
+  eq_of_beq {a b} h := by
+    cases a with | mk o1 f1 =>
+    cases b with | mk o2 f2 =>
+    change (o1 == o2 && f1 == f2) = true at h
+    rw [Bool.and_eq_true, beq_iff_eq, beq_iff_eq] at h
+    rcases h with ⟨rfl, rfl⟩; rfl
+  rfl {a} := by
+    cases a with | mk o f =>
+    change (o == o && f == f) = true
+    simp
+
 theorem array_contains_iff_mem {α : Type} [BEq α] [LawfulBEq α] (xs : Array α) (x : α) :
     xs.contains x = true ↔ x ∈ xs.toList := by
   rw [Array.contains_iff_mem, Array.mem_toList_iff]

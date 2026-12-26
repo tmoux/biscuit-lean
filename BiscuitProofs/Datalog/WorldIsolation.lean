@@ -1341,32 +1341,14 @@ theorem evalPolicies_factSet_eq {w₁ w₂ : World} (hset : WorldFactSetEq w₁ 
 private theorem mapKey_beq_eq_true_iff (a b : MapKey) : (a == b) = true ↔ a = b := by
   cases a <;> cases b <;> simp [BEq.beq, instBEqMapKey.beq]
 
-private theorem fact_beq_eq_true_iff [LawfulBEq Term] (a b : Fact) : (a == b) = true ↔ a = b := by
-  haveI : LawfulBEq Predicate :=
-    { eq_of_beq := by
-        intro p1 p2 h
-        cases p1 with | mk n1 t1 =>
-        cases p2 with | mk n2 t2 =>
-        change (n1 == n2 && t1 == t2) = true at h
-        rw [Bool.and_eq_true, beq_iff_eq, beq_iff_eq] at h
-        rcases h with ⟨rfl, rfl⟩; rfl
-      rfl := by
-        intro p; cases p with | mk n t =>
-        change (n == n && t == t) = true
-        simp }
-  cases a with | mk pa =>
-  cases b with | mk pb =>
-  change (pa == pb) = true ↔ _
-  simp [beq_iff_eq]
+private theorem fact_beq_eq_true_iff (a b : Fact) : (a == b) = true ↔ a = b :=
+  beq_iff_eq
 
-private theorem array_contains_fact_iff [LawfulBEq Term] (xs : Array Fact) (f : Fact) :
-    xs.contains f = true ↔ f ∈ xs.toList := by
-  haveI : LawfulBEq Fact :=
-    { eq_of_beq := fun h => (fact_beq_eq_true_iff _ _).mp h
-      rfl := fun {_} => (fact_beq_eq_true_iff _ _).mpr rfl }
-  exact array_contains_iff_mem xs f
+private theorem array_contains_fact_iff (xs : Array Fact) (f : Fact) :
+    xs.contains f = true ↔ f ∈ xs.toList :=
+  array_contains_iff_mem xs f
 
-private theorem query_mem_iff [LawfulBEq Term] (w : World) (q : Rule) (st : SymbolTable)
+private theorem query_mem_iff (w : World) (q : Rule) (st : SymbolTable)
     (origin : Origin) (blockScopes : Array Scope) (extKeys : Array (Option PublicKey))
     (limits : RunLimits) (ffi : FfiTable)
     (hcap : StepCapOk limits.maxSteps w.steps)
@@ -1469,10 +1451,8 @@ private theorem query_mem_iff [LawfulBEq Term] (w : World) (q : Rule) (st : Symb
           hdone binds origs ((hciff binds origs).mpr hbm) f hi he⟩⟩
 
 /-- **Fact-set permutation invariance for `World.query`**: results are duplicate-free,
-    have identical membership sets, and are permutations of one another.
-    Parameterized by `[LawfulBEq Term]` because Lean 4.36 compiles `deriving BEq` on the
-    nested inductive `Term` in `Biscuit/Datalog/Ast.lean` to an `opaque` function. -/
-theorem query_factSet_perm [LawfulBEq Term] {w₁ w₂ : World} (hset : WorldFactSetEq w₁ w₂) (q : Rule)
+    have identical membership sets, and are permutations of one another. -/
+theorem query_factSet_perm {w₁ w₂ : World} (hset : WorldFactSetEq w₁ w₂) (q : Rule)
     (st : SymbolTable) (origin : Origin) (scopes : Array Scope)
     (extKeys : Array (Option PublicKey)) (limits : RunLimits) (ffi : FfiTable)
     (hc₁ : StepCapOk limits.maxSteps w₁.steps) (hc₂ : StepCapOk limits.maxSteps w₂.steps)
@@ -2506,13 +2486,71 @@ private theorem validateMapEntries_ok_iff (l : List (MapKey × Term)) :
         intro h; exact hc (h k0 v0 (.head _)).1
 
 /-- Compatibility predicate capturing that `Term.validate` accepts duplicate-free map keys.
-    Discharged unconditionally once `hasDuplicateMapKeys` is made non-private in `Biscuit/Datalog/Ast.lean`. -/
+    Discharged unconditionally by `mapValidateNodup_holds`. -/
 def MapValidateNodup : Prop :=
   ∀ es : Array (MapKey × Term),
     (es.toList.map Prod.fst).Nodup → Term.validate (.map es) = Term.validateMapEntries es.toList
 
+private theorem hasDuplicateMapKeys_go_eq_false (entries : Array (MapKey × Term)) :
+    ∀ (fuel i : Nat) (seen : Array MapKey),
+      entries.size - i ≤ fuel →
+      (∀ k ∈ seen.toList, ∀ j, i ≤ j → (hj : j < entries.size) → entries[j].1 ≠ k) →
+      (entries.toList.drop i |>.map Prod.fst).Nodup →
+      hasDuplicateMapKeys.go entries i seen = false := by
+  intro fuel
+  induction fuel with
+  | zero =>
+      intro i seen hle _ _
+      unfold hasDuplicateMapKeys.go
+      have hge : ¬ i < entries.size := by omega
+      simp [hge]
+  | succ fuel' ih =>
+      intro i seen hle hdisj hnd
+      unfold hasDuplicateMapKeys.go
+      by_cases hi : i < entries.size
+      · simp only [hi, ↓reduceDIte]
+        have hnc : seen.contains entries[i].1 = false := by
+          apply Bool.eq_false_iff.mpr
+          intro hc
+          have hmem := (array_contains_iff_mem seen entries[i].1).mp hc
+          exact hdisj entries[i].1 hmem i (Nat.le_refl i) hi rfl
+        simp only [hnc, Bool.false_eq_true, ↓reduceIte]
+        have hdrop : entries.toList.drop i = entries[i] :: entries.toList.drop (i + 1) := by
+          simpa using List.drop_eq_getElem_cons (show i < entries.toList.length by simpa using hi)
+        rw [hdrop, List.map_cons, List.nodup_cons] at hnd
+        apply ih (i + 1) (seen.push entries[i].1) (by omega) _ hnd.2
+        intro k hk j hj hjl heq
+        rw [Array.toList_push, List.mem_append, List.mem_singleton] at hk
+        rcases hk with hks | rfl
+        · exact hdisj k hks j (by omega) hjl heq
+        · apply hnd.1
+          apply List.mem_map.mpr
+          refine ⟨entries[j], ?_, heq⟩
+          have hlen : j - (i + 1) < (entries.toList.drop (i + 1)).length := by
+            rw [List.length_drop, Array.length_toList]; omega
+          have hget : (entries.toList.drop (i + 1))[j - (i + 1)] = entries[j] := by
+            rw [List.getElem_drop]
+            simp [show i + 1 + (j - (i + 1)) = j by omega]
+          rw [← hget]
+          exact List.getElem_mem hlen
+      · simp [hi]
+
+theorem hasDuplicateMapKeys_eq_false_of_nodup (entries : Array (MapKey × Term))
+    (hnd : (entries.toList.map Prod.fst).Nodup) :
+    hasDuplicateMapKeys entries = false :=
+  hasDuplicateMapKeys_go_eq_false entries entries.size 0 #[] (Nat.le_refl _) (by simp) (by simpa using hnd)
+
+theorem mapValidateNodup_holds : MapValidateNodup := by
+  intro es hnd
+  cases es with
+  | mk l =>
+      rw [Term.validate.eq_def]
+      dsimp only
+      rw [hasDuplicateMapKeys_eq_false_of_nodup (.mk l) hnd]
+      simp
+
 mutual
-  theorem canonicalizeTerm_validate (hmap : MapValidateNodup) :
+  theorem canonicalizeTerm_validate :
       ∀ (t : Term), Term.validate t = .ok () → Term.validate (canonicalizeTerm t) = .ok ()
     | .variable _, _ | .integer _, _ | .string _, _ | .date _, _ | .bytes _, _ | .bool _, _ | .null, _ => by
         simp [canonicalizeTerm, Term.validate]
@@ -2528,7 +2566,7 @@ mutual
         obtain ⟨hv, hs, ha, hc, hval, htag⟩ := h x0 hx0
         refine ⟨by rw [canonicalizeTerm_isVariable, hv], by rw [canonicalizeTerm_isSet, hs],
                 by rw [canonicalizeTerm_isArray, ha], canonicalizeTerm_isConstant x0 hc,
-                canonicalizeTerm_validate hmap x0 hval, fun y hy => ?_⟩
+                canonicalizeTerm_validate x0 hval, fun y hy => ?_⟩
         have hmy := mem_sortDedupBy_subset' compareTerm false (canonicalizeTermList elems).toArray hy
         obtain ⟨y0, hy0, rfl⟩ := canonicalizeTermList_mem elems hmy
         rw [canonicalizeTerm_tagRank, canonicalizeTerm_tagRank, htag y0 hy0]
@@ -2541,7 +2579,7 @@ mutual
         intro x hx
         obtain ⟨x0, hx0, rfl⟩ := canonicalizeTermList_mem elems hx
         obtain ⟨hc, hval⟩ := h x0 hx0
-        exact ⟨canonicalizeTerm_isConstant x0 hc, canonicalizeTerm_validate hmap x0 hval⟩
+        exact ⟨canonicalizeTerm_isConstant x0 hc, canonicalizeTerm_validate x0 hval⟩
     | .map (.mk entries), h => by
         rw [Term.validate.eq_def] at h; dsimp only at h
         split at h
@@ -2553,13 +2591,13 @@ mutual
             rw [List.Nodup, List.pairwise_map]
             exact hpw.imp (fun {a b} hlt heq => by
               rw [heq, compareMapKey_lawful.refl] at hlt; cases hlt)
-          rw [hmap _ hnd]
+          rw [mapValidateNodup_holds _ hnd]
           rw [validateMapEntries_ok_iff] at h ⊢
           intro k v hkv
           have hmem := mem_sortDedupBy_subset' keyCmp true (canonicalizeMapEntryList entries).toArray hkv
           obtain ⟨v0, hv0, rfl⟩ := canonicalizeMapEntryList_mem entries hmem
           obtain ⟨hc, hval⟩ := h k v0 hv0
-          exact ⟨canonicalizeTerm_isConstant v0 hc, canonicalizeTerm_validate hmap v0 hval⟩
+          exact ⟨canonicalizeTerm_isConstant v0 hc, canonicalizeTerm_validate v0 hval⟩
   termination_by t => sizeOf t
   decreasing_by
     all_goals
@@ -2623,14 +2661,14 @@ theorem fact_validate_iff (f : Fact) :
   · simp [hc]
   · simp [hc, throw, throwThe, MonadExceptOf.throw, Bind.bind, Except.bind]
 
-theorem canonicalizeFact_validate (hmap : MapValidateNodup) (f : Fact) (h : f.validate = .ok ()) :
+theorem canonicalizeFact_validate (f : Fact) (h : f.validate = .ok ()) :
     (canonicalizeFact f).validate = .ok () := by
   rw [fact_validate_iff] at h ⊢
   intro t ht
   unfold canonicalizeFact canonicalizePredicate at ht
   simp only [Array.toList_map, List.mem_map] at ht
   rcases ht with ⟨t0, ht0, rfl⟩
-  exact ⟨canonicalizeTerm_isConstant t0 (h t0 ht0).1, canonicalizeTerm_validate hmap t0 (h t0 ht0).2⟩
+  exact ⟨canonicalizeTerm_isConstant t0 (h t0 ht0).1, canonicalizeTerm_validate t0 (h t0 ht0).2⟩
 
 private theorem instantiateHead_list_eq (head : Predicate) (bindings : Bindings) (f : Fact)
     (hi : instantiateHead head bindings = .ok f) :
@@ -2734,7 +2772,7 @@ theorem predicate_validate_iff (p : Predicate) :
   unfold Predicate.validate
   exact array_forM_except_ok_iff p.terms Term.validate
 
-theorem instantiateHead_validate (hmap : MapValidateNodup) (head : Predicate) (bindings : Bindings) (f : Fact)
+theorem instantiateHead_validate (head : Predicate) (bindings : Bindings) (f : Fact)
     (hh : head.validate = .ok ())
     (hb : ∀ p ∈ bindings.toList, p.2.isConstant = true ∧ Term.validate p.2 = .ok ())
     (hi : instantiateHead head bindings = .ok f) :
@@ -2776,12 +2814,12 @@ theorem instantiateHead_validate (hmap : MapValidateNodup) (head : Predicate) (b
                       | some p =>
                           rw [hf] at hlk; simp only [Option.some.injEq] at hlk; subst hlk
                           have hp := hb p (Array.mem_toList_iff.mpr (Array.mem_of_find?_eq_some hf))
-                          exact ⟨canonicalizeTerm_isConstant p.2 hp.1, canonicalizeTerm_validate hmap p.2 hp.2⟩
+                          exact ⟨canonicalizeTerm_isConstant p.2 hp.1, canonicalizeTerm_validate p.2 hp.2⟩
               | integer _ | string _ | date _ | bytes _ | bool _ | set _ | null | array _ | map _ =>
                   cases hx
                   have hvx := hl _ (.head _)
                   have hcx := term_isConstant_of_nonvar_validate (fun _ hne => by cases hne) hvx
-                  exact ⟨canonicalizeTerm_isConstant _ hcx, canonicalizeTerm_validate hmap _ hvx⟩
+                  exact ⟨canonicalizeTerm_isConstant _ hcx, canonicalizeTerm_validate _ hvx⟩
             · exact ih as (fun z hz => hl z (.tail _ hz)) hxs y hzm
   intro t ht
   exact hlist head.terms.toList ol hh hml t (by simpa using ht)
