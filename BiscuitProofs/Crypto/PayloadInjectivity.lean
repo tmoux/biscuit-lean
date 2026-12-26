@@ -823,4 +823,171 @@ theorem hasSublistBool_eq_false_iff (needle haystack : List UInt8) :
         refine ⟨fun s heq => h [] s (by simpa using heq), fun p s heq => ?_⟩
         exact h (x :: p) s (by simp [heq])
 
+/-! ## Two-Sided No-Leading-Zero-Extension Injectivity and Raw-Byte Ambiguity -/
+
+private theorem no_lt_of_zero_delim_eq {a b sa sb : List UInt8}
+    (h : ∀ rest, b ≠ a ++ 0 :: rest)
+    (heq : a ++ (0 :: sa) = b ++ (0 :: sb))
+    (hlt : a.length < b.length) : False := by
+  have hgt : a.length + 1 ≤ b.length := by omega
+  have htake := congrArg (List.take (a.length + 1)) heq.symm
+  rw [List.take_append_of_le_length hgt, List.take_append] at htake
+  simp only [List.take_of_length_le (Nat.le_succ _), Nat.add_sub_cancel_left,
+    List.take_succ_cons, List.take_zero] at htake
+  exact h (b.drop (a.length + 1)) (by
+    calc b
+      _ = b.take (a.length + 1) ++ b.drop (a.length + 1) := (List.take_append_drop _ _).symm
+      _ = (a ++ [0]) ++ b.drop (a.length + 1) := by rw [htake]
+      _ = a ++ 0 :: b.drop (a.length + 1) := by simp [List.append_assoc])
+
+/-- Two-sided zero-delimiter injectivity: if neither `d₁` nor `d₂` extends the other with a
+    leading `0` byte, then `d₁ ++ (0 :: s₁) = d₂ ++ (0 :: s₂)` forces `d₁ = d₂ ∧ s₁ = s₂`
+    with no `NoSublist` hypothesis. -/
+theorem two_sided_zero_delim_eq {d₁ d₂ : ByteArray} {s₁ s₂ : List UInt8}
+    (h₁₂ : ∀ rest, d₁.data.toList ≠ d₂.data.toList ++ 0 :: rest)
+    (h₂₁ : ∀ rest, d₂.data.toList ≠ d₁.data.toList ++ 0 :: rest)
+    (heq : d₁.data.toList ++ (0 :: s₁) = d₂.data.toList ++ (0 :: s₂)) :
+    d₁ = d₂ ∧ s₁ = s₂ := by
+  have hlen : d₁.data.toList.length = d₂.data.toList.length := by
+    rcases Nat.lt_trichotomy d₁.data.toList.length d₂.data.toList.length with hlt | he | hgt
+    · exact (no_lt_of_zero_delim_eq h₂₁ heq hlt).elim
+    · exact he
+    · exact (no_lt_of_zero_delim_eq h₁₂ heq.symm hgt).elim
+  obtain ⟨hd, hs⟩ := List.append_inj heq hlen
+  exact ⟨byteArray_ext_toList hd, (List.cons.inj hs).2⟩
+
+/-- `NoSublist`-free injectivity of attenuation `blockPayloadV1` against a plain (no external
+    signature) attenuation payload, using two-sided no-leading-zero extension on block bytes
+    and `validateSignature_no_proper_prefix` on previous signatures. -/
+theorem blockPayloadV1_injective_noZeroExt_att_noExt (alg : Algorithm)
+    {d₁ d₂ : ByteArray} {pk₁ pk₂ : PublicKey}
+    {ps₁ ps₂ : Signature} {es₁ : Option Signature}
+    (h₁₂ : ∀ rest, d₁.data.toList ≠ d₂.data.toList ++ 0 :: rest)
+    (h₂₁ : ∀ rest, d₂.data.toList ≠ d₁.data.toList ++ 0 :: rest)
+    (hpk₁ : pk₁.bytes.size = pk₁.algorithm.publicKeySize)
+    (hpk₂ : pk₂.bytes.size = pk₂.algorithm.publicKeySize)
+    (hsig₁ : validateSignature alg ps₁ = .ok ())
+    (hsig₂ : validateSignature alg ps₂ = .ok ())
+    (h : blockPayloadV1 d₁ pk₁ (some ps₁) es₁ = blockPayloadV1 d₂ pk₂ (some ps₂) none) :
+    d₁ = d₂ ∧ pk₁ = pk₂ ∧ ps₁ = ps₂ ∧ es₁ = none := by
+  have hdecomp : ∀ d pk ps es, (blockPayloadV1 d pk ps es).data.toList =
+      tagBlock.data.toList ++ tagVersion.data.toList ++ (u32ToLeBytes 1).data.toList ++
+      tagPayload.data.toList ++ d.data.toList ++ tagAlgorithm.data.toList ++
+      pk.algorithm.toLeBytes.data.toList ++ tagNextKey.data.toList ++
+      pk.bytes.data.toList ++ tailOf ps es := by
+    intro d pk ps es
+    unfold blockPayloadV1
+    cases ps <;> cases es <;> simp [tailOf, optTag, List.append_assoc]
+  have hl := congrArg (fun b => b.data.toList) h
+  rw [hdecomp, hdecomp] at hl
+  simp only [List.append_assoc, List.append_cancel_left_eq] at hl
+  have htagA : tagAlgorithm.data.toList = 0 :: "ALGORITHM".toUTF8.data.toList ++ [0] := by decide
+  have hsplit :
+      d₁.data.toList ++ (0 :: ("ALGORITHM".toUTF8.data.toList ++ [0] ++
+        pk₁.algorithm.toLeBytes.data.toList ++ tagNextKey.data.toList ++
+        pk₁.bytes.data.toList ++ tailOf (some ps₁) es₁)) =
+      d₂.data.toList ++ (0 :: ("ALGORITHM".toUTF8.data.toList ++ [0] ++
+        pk₂.algorithm.toLeBytes.data.toList ++ tagNextKey.data.toList ++
+        pk₂.bytes.data.toList ++ tailOf (some ps₂) none)) := by
+    simpa [List.append_assoc, htagA] using hl
+  obtain ⟨hd, hrest⟩ := two_sided_zero_delim_eq h₁₂ h₂₁ hsplit
+  simp only [List.append_assoc, List.append_cancel_left_eq] at hrest
+  have hlenA : pk₁.algorithm.toLeBytes.data.toList.length = pk₂.algorithm.toLeBytes.data.toList.length := by
+    show pk₁.algorithm.toLeBytes.size = pk₂.algorithm.toLeBytes.size
+    rw [algorithm_toLeBytes_size, algorithm_toLeBytes_size]
+  obtain ⟨halgL, hrest2⟩ := List.append_inj (by simpa [List.append_assoc] using hrest) hlenA
+  have halg : pk₁.algorithm = pk₂.algorithm := algorithm_toLeBytes_injective (byteArray_ext_toList halgL)
+  have hrest3 : pk₁.bytes.data.toList ++ tailOf (some ps₁) es₁ =
+      pk₂.bytes.data.toList ++ tailOf (some ps₂) none := by
+    simpa [List.append_assoc] using hrest2
+  have hlenPk : pk₁.bytes.data.toList.length = pk₂.bytes.data.toList.length := by
+    show pk₁.bytes.size = pk₂.bytes.size; rw [hpk₁, hpk₂, halg]
+  obtain ⟨hpkL, htail⟩ := List.append_inj hrest3 hlenPk
+  have hpk : pk₁ = pk₂ := by
+    cases pk₁; cases pk₂; simp only at halg hpkL; subst halg
+    exact congrArg _ (byteArray_ext_toList hpkL)
+  simp only [tailOf, optTag, List.append_assoc, List.append_nil, List.append_cancel_left_eq] at htail
+  have hrestNil : optTag tagExternalSig es₁ = [] :=
+    validateSignature_no_proper_prefix alg ps₁ ps₂ hsig₁ hsig₂ htail
+  have hes : es₁ = none := by
+    cases es₁ with
+    | none => rfl
+    | some e =>
+        have hne : tagExternalSig.data.toList ≠ [] := by decide
+        simp [optTag, List.append_eq_nil_iff, hne] at hrestNil
+  subst hes
+  simp only [List.append_nil] at htail
+  exact ⟨hd, hpk, byteArray_ext_toList htail, rfl⟩
+
+/-- `NoSublist`-free injectivity of `externalPayloadV1` under two-sided no-leading-zero
+    extension on block bytes. -/
+theorem externalPayloadV1_injective_noZeroExt {d₁ d₂ : ByteArray} {ps₁ ps₂ : Signature}
+    (h₁₂ : ∀ rest, d₁.data.toList ≠ d₂.data.toList ++ 0 :: rest)
+    (h₂₁ : ∀ rest, d₂.data.toList ≠ d₁.data.toList ++ 0 :: rest)
+    (h : externalPayloadV1 d₁ ps₁ = externalPayloadV1 d₂ ps₂) :
+    d₁ = d₂ ∧ ps₁ = ps₂ := by
+  have hl := congrArg (fun b => b.data.toList) h
+  unfold externalPayloadV1 at hl
+  simp only [ByteArray.data_append, Array.toList_append, List.append_assoc,
+    List.append_cancel_left_eq] at hl
+  have htag : tagPrevSig.data.toList = 0 :: "PREVSIG".toUTF8.data.toList ++ [0] := by decide
+  have hsplit :
+      d₁.data.toList ++ (0 :: ("PREVSIG".toUTF8.data.toList ++ [0] ++ ps₁.data.toList)) =
+      d₂.data.toList ++ (0 :: ("PREVSIG".toUTF8.data.toList ++ [0] ++ ps₂.data.toList)) := by
+    simpa [List.append_assoc, htag] using hl
+  obtain ⟨hd, hps⟩ := two_sided_zero_delim_eq h₁₂ h₂₁ hsplit
+  simp only [List.append_assoc, List.append_cancel_left_eq] at hps
+  exact ⟨hd, byteArray_ext_toList hps⟩
+
+/-- Raw-byte tightness counterexample: without Protobuf framing / no-leading-zero extension,
+    `externalPayloadV1` admits distinct `(d₁, ps₁) ≠ (d₂, ps₂)` with identical byte encodings. -/
+theorem externalPayloadV1_raw_ambiguous :
+    ∃ d₁ d₂ ps₁ ps₂, d₁ ≠ d₂ ∧ ps₁ ≠ ps₂ ∧
+      externalPayloadV1 d₁ ps₁ = externalPayloadV1 d₂ ps₂ := by
+  refine ⟨ByteArray.empty, tagPrevSig, tagPrevSig, ByteArray.empty, ?_, ?_, ?_⟩
+  · intro h
+    have hsz := congrArg ByteArray.size h
+    have htag : tagPrevSig.size = 9 := by decide
+    simp [htag] at hsz
+  · intro h
+    have hsz := congrArg ByteArray.size h
+    have htag : tagPrevSig.size = 9 := by decide
+    simp [htag] at hsz
+  · apply byteArray_ext_toList
+    simp [externalPayloadV1]
+
+/-- Raw-byte tightness counterexample: without Protobuf framing / no-leading-zero extension,
+    `blockPayloadV1` confuses an externally-signed block with a plain attenuation block even
+    when the public key has valid Ed25519 length and both `ps₁`, `ps₂` pass `validateSignature .ed25519`. -/
+theorem blockPayloadV1_raw_ambiguous :
+    ∃ (d₁ d₂ : ByteArray) (pk : PublicKey) (ps₁ ps₂ e₁ : Signature),
+      d₁ ≠ d₂ ∧
+      pk.bytes.size = pk.algorithm.publicKeySize ∧
+      validateSignature .ed25519 ps₁ = .ok () ∧
+      validateSignature .ed25519 ps₂ = .ok () ∧
+      blockPayloadV1 d₁ pk (some ps₁) (some e₁) = blockPayloadV1 d₂ pk (some ps₂) none := by
+  let pk : PublicKey := ⟨.ed25519, ByteArray.mk (Array.replicate 32 0)⟩
+  let ps₁ : Signature := ByteArray.mk (Array.replicate 64 1)
+  let ps₂ : Signature := ByteArray.mk (Array.replicate 64 2)
+  let mid : ByteArray :=
+    tagAlgorithm ++ pk.algorithm.toLeBytes ++ tagNextKey ++ pk.bytes ++ tagPrevSig
+  let d₁ : ByteArray := ByteArray.empty
+  let d₂ : ByteArray := mid ++ ps₁ ++ tagExternalSig
+  let e₁ : Signature := mid ++ ps₂
+  refine ⟨d₁, d₂, pk, ps₁, ps₂, e₁, ?_, ?_, ?_, ?_, ?_⟩
+  · intro h
+    have hsz := congrArg ByteArray.size h
+    have hpos : 0 < d₂.size := by
+      dsimp only [d₂, mid, ps₁]
+      rw [ByteArray.size_append, ByteArray.size_append]
+      have hps : (ByteArray.mk (Array.replicate 64 1)).size = 64 := by simp [ByteArray.size]
+      omega
+    simp [d₁] at hsz
+    omega
+  · simp [pk, Algorithm.publicKeySize, ByteArray.size]
+  · simp [validateSignature, ps₁, ByteArray.size]
+  · simp [validateSignature, ps₂, ByteArray.size]
+  · apply byteArray_ext_toList
+    simp [blockPayloadV1, d₁, d₂, e₁, mid]
+
 end BiscuitProofs.Crypto
