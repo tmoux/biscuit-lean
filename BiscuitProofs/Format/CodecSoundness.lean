@@ -1,5 +1,6 @@
 import BiscuitProofs.Format.WirePrimitives
 import BiscuitProofs.Format.MessageRoundtrip
+import BiscuitProofs.Format.DatalogRoundtrip
 import BiscuitProofs.Format.SymbolTableSoundness
 import BiscuitProofs.Crypto.PayloadInjectivity
 

@@ -693,6 +693,369 @@ theorem decodeSubmessage_at {α : Type} (pre body post : ByteArray) (endPos : Na
       (pre ++ encodeTag fn .lengthDelimited).size + (encodeVarint body.size.toUInt64).size := ByteArray.size_append
   rw [heq2, ← hpre2, hdec]; dsimp only; congr 2; omega
 
+theorem decodeBoolField_at (pre post : ByteArray) (endPos : Nat) (fn : UInt32) (b : Bool)
+    (hend : pre.size + (fieldBool fn b).size ≤ endPos) :
+    decodeBoolField (pre ++ fieldBool fn b ++ post) fn .varint
+      (pre.size + (encodeTag fn .varint).size) endPos =
+      .ok (b, pre.size + (fieldBool fn b).size) := by
+  have hsz : (fieldBool fn b).size = (encodeTag fn .varint).size + (encodeBool b).size := by
+    cases b <;> simp [fieldBool, fieldVarint, encodeBool]
+  have heq : pre ++ fieldBool fn b ++ post = (pre ++ encodeTag fn .varint) ++ encodeBool b ++ post := by
+    cases b <;> simp [fieldBool, fieldVarint, encodeBool, ByteArray.append_assoc]
+  have hpre : (pre ++ encodeTag fn .varint).size = pre.size + (encodeTag fn .varint).size := ByteArray.size_append
+  unfold decodeBoolField
+  rw [expectWireType_self]; simp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
+  rw [heq, ← hpre, decodeBool_at]; dsimp only
+  simp [hpre, hsz, Nat.add_assoc]; omega
+
+theorem decodeStringField_at (pre post : ByteArray) (endPos : Nat) (fn : UInt32) (s : String)
+    (hsz : s.toUTF8.size < UInt64.size)
+    (hend : pre.size + (fieldString fn s).size ≤ endPos)
+    (hebuf : endPos ≤ (pre ++ fieldString fn s ++ post).size) :
+    decodeStringField (pre ++ fieldString fn s ++ post) fn .lengthDelimited
+      (pre.size + (encodeTag fn .lengthDelimited).size) endPos =
+      .ok (s, pre.size + (fieldString fn s).size) := by
+  have hszf : (fieldString fn s).size = (encodeTag fn .lengthDelimited).size + (encodeString s).size :=
+    ByteArray.size_append
+  have heq : pre ++ fieldString fn s ++ post =
+      (pre ++ encodeTag fn .lengthDelimited) ++ encodeString s ++ post := by
+    simp [fieldString, fieldBytes, encodeString, ByteArray.append_assoc]
+  have hpre : (pre ++ encodeTag fn .lengthDelimited).size = pre.size + (encodeTag fn .lengthDelimited).size :=
+    ByteArray.size_append
+  unfold decodeStringField
+  rw [expectWireType_self]; simp only [Bind.bind, Except.bind]
+  rw [heq, ← hpre, decodeString_at _ post s endPos hsz (by omega) (by rw [← heq]; exact hebuf),
+    hpre, hszf, Nat.add_assoc]
+
+theorem step_fieldBool {α : Type} (pre post : ByteArray) (endPos : Nat)
+    (fn : UInt32) (b : Bool) (h1 : 0 < fn) (h2 : fn ≤ 0x1FFFFFFF)
+    (hend : pre.size + (fieldBool fn b).size ≤ endPos)
+    (init st' : α) (step : α → UInt32 → WireType → Nat → Except DecodeError (α × Nat))
+    (hstep : step init fn .varint (pre.size + (encodeTag fn .varint).size) =
+      .ok (st', pre.size + (fieldBool fn b).size)) :
+    decodeFields (pre ++ fieldBool fn b ++ post) pre.size endPos init step =
+      decodeFields (pre ++ fieldBool fn b ++ post) (pre.size + (fieldBool fn b).size) endPos st' step :=
+  step_fieldVarint pre post endPos fn (if b then 1 else 0) h1 h2 hend init st' step hstep
+
+theorem step_fieldString {α : Type} (pre post : ByteArray) (endPos : Nat)
+    (fn : UInt32) (s : String) (h1 : 0 < fn) (h2 : fn ≤ 0x1FFFFFFF)
+    (hend : pre.size + (fieldString fn s).size ≤ endPos)
+    (init st' : α) (step : α → UInt32 → WireType → Nat → Except DecodeError (α × Nat))
+    (hstep : step init fn .lengthDelimited (pre.size + (encodeTag fn .lengthDelimited).size) =
+      .ok (st', pre.size + (fieldString fn s).size)) :
+    decodeFields (pre ++ fieldString fn s ++ post) pre.size endPos init step =
+      decodeFields (pre ++ fieldString fn s ++ post) (pre.size + (fieldString fn s).size) endPos st' step :=
+  step_fieldBytes pre s.toUTF8 post endPos fn h1 h2 hend init st' step hstep
+
+/-! ### 6. Wire Size Bounds & Generic `decodeFields` Combinators -/
+
+private theorem encodeVarintAux_length_le (fuel : Nat) (v : UInt64) :
+    (encodeVarintAux fuel v).length ≤ fuel := by
+  induction fuel generalizing v with
+  | zero => simp [encodeVarintAux]
+  | succ fuel' ih =>
+      unfold encodeVarintAux
+      split
+      · simp
+      · simp [Nat.succ_le_succ (ih _)]
+
+theorem encodeVarint_size_le (n : UInt64) : (encodeVarint n).size ≤ 10 := by
+  simpa [encodeVarint, ByteArray.size] using encodeVarintAux_length_le 10 n
+
+theorem encodeTag_size_le (fn : UInt32) (wt : WireType) : (encodeTag fn wt).size ≤ 10 :=
+  encodeVarint_size_le _
+
+theorem fieldVarint_size_le (fn : UInt32) (v : UInt64) : (fieldVarint fn v).size ≤ 20 := by
+  have h1 := encodeTag_size_le fn .varint
+  have h2 := encodeVarint_size_le v
+  simp only [fieldVarint, ByteArray.size_append]; omega
+
+theorem fieldInt64_size_le (fn : UInt32) (v : Int64) : (fieldInt64 fn v).size ≤ 20 :=
+  fieldVarint_size_le fn v.toUInt64
+
+theorem fieldUInt32_size_le (fn : UInt32) (v : UInt32) : (fieldUInt32 fn v).size ≤ 20 :=
+  fieldVarint_size_le fn v.toUInt64
+
+theorem size_le_fieldBytes (fn : UInt32) (b : ByteArray) : b.size ≤ (fieldBytes fn b).size := by
+  simp [fieldBytes, encodeBytes]; omega
+
+theorem size_le_fieldString (fn : UInt32) (s : String) : s.toUTF8.size ≤ (fieldString fn s).size :=
+  size_le_fieldBytes fn s.toUTF8
+
+theorem size_le_fieldMessage (fn : UInt32) (b : ByteArray) : b.size ≤ (fieldMessage fn b).size :=
+  size_le_fieldBytes fn b
+
+theorem foldl_append_shift {β : Type} (f : β → ByteArray) (base : ByteArray) (xs : List β) :
+    xs.foldl (fun acc x => acc ++ f x) base =
+      base ++ xs.foldl (fun acc x => acc ++ f x) ByteArray.empty := by
+  induction xs generalizing base with
+  | nil => simp
+  | cons x xs ih =>
+      simp only [List.foldl_cons, ByteArray.empty_append]
+      rw [ih (base ++ f x), ih (f x), ByteArray.append_assoc]
+
+theorem foldl_append_base_size_le {β : Type} (f : β → ByteArray) (base : ByteArray) (xs : List β) :
+    base.size ≤ (xs.foldl (fun acc x => acc ++ f x) base).size := by
+  rw [foldl_append_shift]; simp
+
+theorem foldl_append_mem_size_le {β : Type} (f : β → ByteArray) (base : ByteArray) (xs : List β)
+    {x : β} (hx : x ∈ xs) :
+    (f x).size ≤ (xs.foldl (fun acc y => acc ++ f y) base).size := by
+  induction xs generalizing base with
+  | nil => cases hx
+  | cons y ys ih =>
+      simp only [List.foldl_cons]
+      rcases List.mem_cons.mp hx with rfl | hmem
+      · have hle := foldl_append_base_size_le f (base ++ f x) ys
+        simp only [ByteArray.size_append] at hle; omega
+      · exact ih (base ++ f y) hmem
+
+theorem foldl_push_toArray {β : Type} (acc : Array β) (xs : List β) :
+    xs.foldl Array.push acc = acc ++ xs.toArray := by
+  induction xs generalizing acc with
+  | nil => simp
+  | cons x xs ih =>
+      simp only [List.foldl_cons, ih]
+      exact Array.ext' (by simp)
+
+/-- Composable predicate expressing that `decodeFields` advances across `seg` from state `st₁` to `st₂`. -/
+abbrev Advances {α : Type}
+    (step : ByteArray → Nat → α → UInt32 → WireType → Nat → Except DecodeError (α × Nat))
+    (seg : ByteArray) (st₁ st₂ : α) : Prop :=
+  ∀ (pre post : ByteArray) (endPos : Nat),
+    pre.size + seg.size ≤ endPos →
+    endPos ≤ (pre ++ seg ++ post).size →
+    decodeFields (pre ++ seg ++ post) pre.size endPos st₁ (step (pre ++ seg ++ post) endPos) =
+      decodeFields (pre ++ seg ++ post) (pre.size + seg.size) endPos st₂ (step (pre ++ seg ++ post) endPos)
+
+theorem Advances.refl {α : Type}
+    (step : ByteArray → Nat → α → UInt32 → WireType → Nat → Except DecodeError (α × Nat))
+    (st : α) : Advances step ByteArray.empty st st := by
+  intro pre post endPos _ _; simp
+
+theorem Advances.trans {α : Type}
+    {step : ByteArray → Nat → α → UInt32 → WireType → Nat → Except DecodeError (α × Nat)}
+    {s₁ s₂ : ByteArray} {st₁ st₂ st₃ : α}
+    (h₁ : Advances step s₁ st₁ st₂) (h₂ : Advances step s₂ st₂ st₃) :
+    Advances step (s₁ ++ s₂) st₁ st₃ := by
+  intro pre post endPos hend hebuf
+  have ha1 : pre ++ (s₁ ++ s₂) ++ post = pre ++ s₁ ++ (s₂ ++ post) := by simp [ByteArray.append_assoc]
+  have ha2 : pre ++ s₁ ++ (s₂ ++ post) = (pre ++ s₁) ++ s₂ ++ post := by simp [ByteArray.append_assoc]
+  have hsz : (s₁ ++ s₂).size = s₁.size + s₂.size := ByteArray.size_append
+  rw [ha1, h₁ pre (s₂ ++ post) endPos (by omega) (by rw [← ha1]; exact hebuf)]
+  rw [ha2, show pre.size + s₁.size = (pre ++ s₁).size by simp]
+  rw [h₂ (pre ++ s₁) post endPos (by simp; omega) (by rw [← ha2, ← ha1]; exact hebuf)]
+  rw [← ha2, ← ha1]; simp [hsz, Nat.add_assoc]
+
+theorem Advances.run {α : Type}
+    {step : ByteArray → Nat → α → UInt32 → WireType → Nat → Except DecodeError (α × Nat)}
+    {seg : ByteArray} {st₁ st₂ : α}
+    (h : Advances step seg st₁ st₂) (pre post : ByteArray) :
+    decodeFields (pre ++ seg ++ post) pre.size (pre.size + seg.size) st₁
+      (step (pre ++ seg ++ post) (pre.size + seg.size)) = .ok st₂ := by
+  rw [h pre post (pre.size + seg.size) (Nat.le_refl _) (by simp), decodeFields_empty]
+
+theorem Advances.fieldVarint {α : Type}
+    (step : ByteArray → Nat → α → UInt32 → WireType → Nat → Except DecodeError (α × Nat))
+    (fn : UInt32) (v : UInt64) (h1 : 0 < fn) (h2 : fn ≤ 0x1FFFFFFF)
+    (st st' : α) (upd : α → UInt64 → α) (hup : upd st v = st')
+    (hmatch : ∀ buf endPos a cur,
+      step buf endPos a fn .varint cur = do
+        let (x, next) ← decodeVarintField buf fn .varint cur endPos
+        pure (upd a x, next)) :
+    Advances step (fieldVarint fn v) st st' := by
+  intro pre post endPos hend _
+  exact step_fieldVarint pre post endPos fn v h1 h2 hend st st' _ (by
+    rw [hmatch]; simp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
+    rw [decodeVarintField_at pre post endPos fn v hend]; dsimp only; rw [hup])
+
+theorem Advances.fieldUInt32 {α : Type}
+    (step : ByteArray → Nat → α → UInt32 → WireType → Nat → Except DecodeError (α × Nat))
+    (fn : UInt32) (v : UInt32) (h1 : 0 < fn) (h2 : fn ≤ 0x1FFFFFFF)
+    (st st' : α) (upd : α → UInt32 → α) (hup : upd st v = st')
+    (hmatch : ∀ buf endPos a cur,
+      step buf endPos a fn .varint cur = do
+        let (x, next) ← decodeUInt32Field buf fn .varint cur endPos
+        pure (upd a x, next)) :
+    Advances step (fieldUInt32 fn v) st st' := by
+  intro pre post endPos hend _
+  exact step_fieldUInt32 pre post endPos fn v h1 h2 hend st st' _ (by
+    rw [hmatch]; simp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
+    rw [decodeUInt32Field_at pre post endPos fn v hend]; dsimp only; rw [hup])
+
+theorem Advances.fieldInt64 {α : Type}
+    (step : ByteArray → Nat → α → UInt32 → WireType → Nat → Except DecodeError (α × Nat))
+    (fn : UInt32) (v : Int64) (h1 : 0 < fn) (h2 : fn ≤ 0x1FFFFFFF)
+    (st st' : α) (upd : α → Int64 → α) (hup : upd st v = st')
+    (hmatch : ∀ buf endPos a cur,
+      step buf endPos a fn .varint cur = do
+        let (x, next) ← decodeInt64Field buf fn .varint cur endPos
+        pure (upd a x, next)) :
+    Advances step (fieldInt64 fn v) st st' := by
+  intro pre post endPos hend _
+  exact step_fieldInt64 pre post endPos fn v h1 h2 hend st st' _ (by
+    rw [hmatch]; simp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
+    rw [decodeInt64Field_at pre post endPos fn v hend]; dsimp only; rw [hup])
+
+theorem Advances.fieldBool {α : Type}
+    (step : ByteArray → Nat → α → UInt32 → WireType → Nat → Except DecodeError (α × Nat))
+    (fn : UInt32) (b : Bool) (h1 : 0 < fn) (h2 : fn ≤ 0x1FFFFFFF)
+    (st st' : α) (upd : α → Bool → α) (hup : upd st b = st')
+    (hmatch : ∀ buf endPos a cur,
+      step buf endPos a fn .varint cur = do
+        let (x, next) ← decodeBoolField buf fn .varint cur endPos
+        pure (upd a x, next)) :
+    Advances step (fieldBool fn b) st st' := by
+  intro pre post endPos hend _
+  exact step_fieldBool pre post endPos fn b h1 h2 hend st st' _ (by
+    rw [hmatch]; simp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
+    rw [decodeBoolField_at pre post endPos fn b hend]; dsimp only; rw [hup])
+
+theorem Advances.fieldBytes {α : Type}
+    (step : ByteArray → Nat → α → UInt32 → WireType → Nat → Except DecodeError (α × Nat))
+    (fn : UInt32) (data : ByteArray) (h1 : 0 < fn) (h2 : fn ≤ 0x1FFFFFFF)
+    (hsz : data.size < UInt64.size)
+    (st st' : α) (upd : α → ByteArray → α) (hup : upd st data = st')
+    (hmatch : ∀ buf endPos a cur,
+      step buf endPos a fn .lengthDelimited cur = do
+        let (x, next) ← decodeBytesField buf fn .lengthDelimited cur endPos
+        pure (upd a x, next)) :
+    Advances step (fieldBytes fn data) st st' := by
+  intro pre post endPos hend hebuf
+  exact step_fieldBytes pre data post endPos fn h1 h2 hend st st' _ (by
+    rw [hmatch]; simp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
+    rw [decodeBytesField_at pre data post endPos fn hsz hend hebuf]; dsimp only; rw [hup])
+
+theorem Advances.fieldString {α : Type}
+    (step : ByteArray → Nat → α → UInt32 → WireType → Nat → Except DecodeError (α × Nat))
+    (fn : UInt32) (s : String) (h1 : 0 < fn) (h2 : fn ≤ 0x1FFFFFFF)
+    (hsz : s.toUTF8.size < UInt64.size)
+    (st st' : α) (upd : α → String → α) (hup : upd st s = st')
+    (hmatch : ∀ buf endPos a cur,
+      step buf endPos a fn .lengthDelimited cur = do
+        let (x, next) ← decodeStringField buf fn .lengthDelimited cur endPos
+        pure (upd a x, next)) :
+    Advances step (fieldString fn s) st st' := by
+  intro pre post endPos hend hebuf
+  exact step_fieldString pre post endPos fn s h1 h2 hend st st' _ (by
+    rw [hmatch]; simp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
+    rw [decodeStringField_at pre post endPos fn s hsz hend hebuf]; dsimp only; rw [hup])
+
+theorem Advances.fieldMessage {α β : Type}
+    (step : ByteArray → Nat → α → UInt32 → WireType → Nat → Except DecodeError (α × Nat))
+    (fn : UInt32) (body : ByteArray) (h1 : 0 < fn) (h2 : fn ≤ 0x1FFFFFFF)
+    (dec : ByteArray → Nat → Nat → Except DecodeError β) (val : β)
+    (hsz : body.size < UInt64.size)
+    (hdec : ∀ pre' post', dec (pre' ++ body ++ post') pre'.size (pre'.size + body.size) = .ok val)
+    (st st' : α) (upd : α → β → α) (hup : upd st val = st')
+    (hmatch : ∀ buf endPos a cur,
+      step buf endPos a fn .lengthDelimited cur = do
+        let (x, next) ← decodeSubmessage buf fn .lengthDelimited cur endPos dec
+        pure (upd a x, next)) :
+    Advances step (fieldMessage fn body) st st' := by
+  intro pre post endPos hend hebuf
+  exact step_fieldMessage pre body post endPos fn h1 h2 hend st st' _ (by
+    rw [hmatch]; simp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
+    rw [decodeSubmessage_at pre body post endPos fn dec val hsz hend hebuf (hdec _ post)]; dsimp only; rw [hup])
+
+/-- Generic `decodeFields` combinator for optional fields appended to `base`. -/
+theorem decodeFields_opt {α β : Type}
+    (step : ByteArray → Nat → α → UInt32 → WireType → Nat → Except DecodeError (α × Nat))
+    (base : ByteArray) (encField : β → ByteArray) (opt : Option β)
+    (st₀ st₁ : α) (upd : α → Option β → α)
+    (hbase : Advances step base st₀ st₁)
+    (hnone : upd st₁ none = st₁)
+    (hsome : ∀ x, opt = some x → Advances step (encField x) st₁ (upd st₁ (some x))) :
+    Advances step (Option.casesOn (motive := fun _ => ByteArray) opt base (fun x => base ++ encField x))
+      st₀ (upd st₁ opt) := by
+  cases opt with
+  | none => simpa [hnone] using hbase
+  | some x => exact hbase.trans (hsome x rfl)
+
+/-- Generic `decodeFields` combinator for repeated submessage fields (`xs.foldl ... base`). -/
+theorem decodeFields_repeatedSubmessage {α β : Type}
+    (step : ByteArray → Nat → α → UInt32 → WireType → Nat → Except DecodeError (α × Nat))
+    (fn : UInt32) (h1 : 0 < fn) (h2 : fn ≤ 0x1FFFFFFF)
+    (enc : β → ByteArray) (dec : ByteArray → Nat → Nat → Except DecodeError β)
+    (push : α → β → α)
+    (hmatch : ∀ buf endPos st cur,
+      step buf endPos st fn .lengthDelimited cur = do
+        let (x, next) ← decodeSubmessage buf fn .lengthDelimited cur endPos dec
+        pure (push st x, next))
+    (P : β → Prop)
+    (hdec : ∀ x pre' post', P x →
+      (enc x).size < UInt64.size ∧
+      dec (pre' ++ enc x ++ post') pre'.size (pre'.size + (enc x).size) = .ok x)
+    (xs : List β) (hxs : ∀ x ∈ xs, P x)
+    (base : ByteArray) (st₀ st₁ : α) (hbase : Advances step base st₀ st₁) :
+    Advances step (xs.foldl (fun acc x => acc ++ fieldMessage fn (enc x)) base) st₀ (xs.foldl push st₁) := by
+  induction xs generalizing base st₁ hbase with
+  | nil => simpa using hbase
+  | cons x xs ih =>
+      have hx := hxs x List.mem_cons_self
+      have hstep : Advances step (fieldMessage fn (enc x)) st₁ (push st₁ x) :=
+        Advances.fieldMessage step fn (enc x) h1 h2 dec x
+          (hdec x ByteArray.empty ByteArray.empty hx).1
+          (fun pre' post' => (hdec x pre' post' hx).2)
+          st₁ (push st₁ x) push rfl hmatch
+      exact ih (fun y hy => hxs y (List.mem_cons_of_mem x hy)) (base ++ fieldMessage fn (enc x)) (push st₁ x)
+        (hbase.trans hstep)
+
+/-- Generic `decodeFields` combinator for repeated string fields (`xs.foldl ... base`). -/
+theorem decodeFields_repeatedString {α : Type}
+    (step : ByteArray → Nat → α → UInt32 → WireType → Nat → Except DecodeError (α × Nat))
+    (fn : UInt32) (h1 : 0 < fn) (h2 : fn ≤ 0x1FFFFFFF)
+    (push : α → String → α)
+    (hmatch : ∀ buf endPos st cur,
+      step buf endPos st fn .lengthDelimited cur = do
+        let (s, next) ← decodeStringField buf fn .lengthDelimited cur endPos
+        pure (push st s, next))
+    (xs : List String) (hxs : ∀ s ∈ xs, s.toUTF8.size < UInt64.size)
+    (base : ByteArray) (st₀ st₁ : α) (hbase : Advances step base st₀ st₁) :
+    Advances step (xs.foldl (fun acc s => acc ++ fieldString fn s) base) st₀ (xs.foldl push st₁) := by
+  induction xs generalizing base st₁ hbase with
+  | nil => simpa using hbase
+  | cons s xs ih =>
+      have hs := hxs s List.mem_cons_self
+      have hstep : Advances step (fieldString fn s) st₁ (push st₁ s) :=
+        Advances.fieldString step fn s h1 h2 hs st₁ (push st₁ s) push rfl hmatch
+      exact ih (fun y hy => hxs y (List.mem_cons_of_mem s hy)) (base ++ fieldString fn s) (push st₁ s)
+        (hbase.trans hstep)
+
+/-- Generic `decodeFields` combinator for repeated unpacked `UInt32` varint fields (`Op.closure` `params`). -/
+theorem decodeFields_repeatedUInt32 {α : Type}
+    (step : ByteArray → Nat → α → UInt32 → WireType → Nat → Except DecodeError (α × Nat))
+    (fn : UInt32) (h1 : 0 < fn) (h2 : fn ≤ 0x1FFFFFFF)
+    (push : α → UInt32 → α)
+    (hmatch : ∀ buf endPos st cur (p : UInt32),
+      decodeUInt32 buf cur = .ok (p, cur + (encodeUInt32 p).size) →
+      cur + (encodeUInt32 p).size ≤ endPos →
+      step buf endPos st fn .varint cur = .ok (push st p, cur + (encodeUInt32 p).size))
+    (xs : List UInt32)
+    (base : ByteArray) (st₀ st₁ : α) (hbase : Advances step base st₀ st₁) :
+    Advances step (xs.foldl (fun acc p => acc ++ fieldUInt32 fn p) base) st₀ (xs.foldl push st₁) := by
+  induction xs generalizing base st₁ hbase with
+  | nil => simpa using hbase
+  | cons p xs ih =>
+      have hstep : Advances step (fieldUInt32 fn p) st₁ (push st₁ p) := by
+        intro pre post endPos hend _
+        exact step_fieldUInt32 pre post endPos fn p h1 h2 hend st₁ (push st₁ p) _ (by
+          have hsz : (fieldUInt32 fn p).size = (encodeTag fn .varint).size + (encodeUInt32 p).size :=
+            ByteArray.size_append
+          have heq : pre ++ fieldUInt32 fn p ++ post =
+              (pre ++ encodeTag fn .varint) ++ encodeUInt32 p ++ post := by
+            simp [fieldUInt32, fieldVarint, encodeUInt32, ByteArray.append_assoc]
+          have hpre : (pre ++ encodeTag fn .varint).size = pre.size + (encodeTag fn .varint).size :=
+            ByteArray.size_append
+          have hdec : decodeUInt32 (pre ++ fieldUInt32 fn p ++ post)
+              (pre.size + (encodeTag fn .varint).size) =
+              .ok (p, pre.size + (encodeTag fn .varint).size + (encodeUInt32 p).size) := by
+            rw [heq, ← hpre, decodeUInt32_at, hpre]
+          rw [show pre.size + (fieldUInt32 fn p).size =
+              pre.size + (encodeTag fn .varint).size + (encodeUInt32 p).size by omega]
+          exact hmatch _ endPos st₁ _ p hdec (by omega))
+      exact ih (base ++ fieldUInt32 fn p) (push st₁ p) (hbase.trans hstep)
+
 /-- Top-level `decodeTopLevel` round-trip reduction from a slice-level round-trip theorem. -/
 theorem decodeTopLevel_of_slice {α : Type} (limits : DecodeLimits) (buf : ByteArray)
     (decSlice : Nat → ByteArray → Nat → Nat → Except DecodeError α) (val : α)

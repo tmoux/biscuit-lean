@@ -377,89 +377,87 @@ theorem encodeRawToken_injective (t1 t2 : RawToken)
 
 /-! ### 2. Datalog & Exchange Message Round-Trips -/
 
-private theorem decodeKindFfiFields_single (depth : Nat) (k : UInt64) :
-    decodeKindFfiFields depth (ByteArray.empty ++ fieldVarint 1 k ++ ByteArray.empty)
-      ByteArray.empty.size (ByteArray.empty.size + (fieldVarint 1 k).size) = .ok (some k, none) := by
+private theorem decodeKindFfiFields_single (depth : Nat) (pre post : ByteArray) (k : UInt64) :
+    decodeKindFfiFields depth (pre ++ fieldVarint 1 k ++ post)
+      pre.size (pre.size + (fieldVarint 1 k).size) = .ok (some k, none) := by
   unfold decodeKindFfiFields
-  rw [step_fieldVarint ByteArray.empty ByteArray.empty _ 1 k (by decide) (by decide) (Nat.le_refl _)
+  rw [step_fieldVarint pre post _ 1 k (by decide) (by decide) (Nat.le_refl _)
     (none, none) (some k, none) _ (by
       simp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
-      rw [decodeVarintField_at ByteArray.empty ByteArray.empty _ 1 k (Nat.le_refl _)])]
+      rw [decodeVarintField_at pre post _ 1 k (Nat.le_refl _)])]
   rw [decodeFields_empty]
 
-private theorem decodeKindFfiFields_pair (depth : Nat) (k name : UInt64) :
-    decodeKindFfiFields depth (ByteArray.empty ++ (fieldVarint 1 k ++ fieldVarint 2 name) ++ ByteArray.empty)
-      ByteArray.empty.size (ByteArray.empty.size + (fieldVarint 1 k ++ fieldVarint 2 name).size) =
+private theorem decodeKindFfiFields_pair (depth : Nat) (pre post : ByteArray) (k name : UInt64) :
+    decodeKindFfiFields depth (pre ++ (fieldVarint 1 k ++ fieldVarint 2 name) ++ post)
+      pre.size (pre.size + (fieldVarint 1 k ++ fieldVarint 2 name).size) =
       .ok (some k, some name) := by
   unfold decodeKindFfiFields
   let f1 := fieldVarint 1 k
   let f2 := fieldVarint 2 name
-  have hle1 : ByteArray.empty.size + f1.size ≤ ByteArray.empty.size + (f1 ++ f2).size := by simp
-  have hbuf1 : ByteArray.empty ++ (f1 ++ f2) ++ ByteArray.empty = ByteArray.empty ++ f1 ++ f2 := by simp
-  have hbuf2 : ByteArray.empty ++ f1 ++ f2 = f1 ++ f2 ++ ByteArray.empty := by simp
-  rw [hbuf1, step_fieldVarint ByteArray.empty f2 _ 1 k (by decide) (by decide) hle1
+  have hle1 : pre.size + f1.size ≤ pre.size + (f1 ++ f2).size := by simp
+  have hbuf1 : pre ++ (f1 ++ f2) ++ post = pre ++ f1 ++ (f2 ++ post) := by simp [ByteArray.append_assoc]
+  have hbuf2 : pre ++ f1 ++ (f2 ++ post) = (pre ++ f1) ++ f2 ++ post := by simp [ByteArray.append_assoc]
+  rw [hbuf1, step_fieldVarint pre (f2 ++ post) _ 1 k (by decide) (by decide) hle1
     (none, none) (some k, none) _ (by
       simp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
-      rw [decodeVarintField_at ByteArray.empty f2 _ 1 k hle1])]
-  rw [hbuf2, show ByteArray.empty.size + f1.size = f1.size by simp]
-  have hle2 : f1.size + f2.size ≤ ByteArray.empty.size + (f1 ++ f2).size := by simp
-  rw [step_fieldVarint f1 ByteArray.empty _ 2 name (by decide) (by decide) hle2
+      rw [decodeVarintField_at pre (f2 ++ post) _ 1 k hle1])]
+  rw [hbuf2, show pre.size + f1.size = (pre ++ f1).size by simp]
+  have hle2 : (pre ++ f1).size + f2.size ≤ pre.size + (f1 ++ f2).size := by simp [Nat.add_assoc]
+  rw [step_fieldVarint (pre ++ f1) post _ 2 name (by decide) (by decide) hle2
     (some k, none) (some k, some name) _ (by
       simp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
-      rw [decodeVarintField_at f1 ByteArray.empty _ 2 name hle2])]
-  rw [show f1.size + f2.size = ByteArray.empty.size + (f1 ++ f2).size by simp, decodeFields_empty]
+      rw [decodeVarintField_at (pre ++ f1) post _ 2 name hle2])]
+  rw [show (pre ++ f1).size + f2.size = pre.size + (f1 ++ f2).size by simp [Nat.add_assoc],
+    decodeFields_empty]
 
-theorem scope_roundtrip (s : Scope) (limits : DecodeLimits := {})
-    (hlim : (encodeScope s).size ≤ limits.maxMessageSize) :
-    decodeScope (encodeScope s) limits = .ok s := by
-  refine decodeTopLevel_of_slice limits _ _ s hlim ?_
+theorem decodeScopeSlice_encodeScope (depth : Nat) (pre post : ByteArray) (s : Scope) :
+    decodeScopeSlice depth (pre ++ encodeScope s ++ post) pre.size
+      (pre.size + (encodeScope s).size) = .ok s := by
   cases s with
   | authority =>
       unfold decodeScopeSlice encodeScope
-      rw [step_fieldVarint ByteArray.empty ByteArray.empty _ 1 0 (by decide) (by decide) (Nat.le_refl _)
+      rw [step_fieldVarint pre post _ 1 0 (by decide) (by decide) (Nat.le_refl _)
         none (some .authority) _ (by
           simp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
-          rw [decodeVarintField_at ByteArray.empty ByteArray.empty _ 1 0 (Nat.le_refl _)]; rfl)]
+          rw [decodeVarintField_at pre post _ 1 0 (Nat.le_refl _)]; rfl)]
       rw [decodeFields_empty]; rfl
   | previous =>
       unfold decodeScopeSlice encodeScope
-      rw [step_fieldVarint ByteArray.empty ByteArray.empty _ 1 1 (by decide) (by decide) (Nat.le_refl _)
+      rw [step_fieldVarint pre post _ 1 1 (by decide) (by decide) (Nat.le_refl _)
         none (some .previous) _ (by
           simp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
-          rw [decodeVarintField_at ByteArray.empty ByteArray.empty _ 1 1 (Nat.le_refl _)]; rfl)]
+          rw [decodeVarintField_at pre post _ 1 1 (Nat.le_refl _)]; rfl)]
       rw [decodeFields_empty]; rfl
   | publicKey idx =>
       unfold decodeScopeSlice encodeScope
-      rw [step_fieldInt64 ByteArray.empty ByteArray.empty _ 2 idx (by decide) (by decide) (Nat.le_refl _)
+      rw [step_fieldInt64 pre post _ 2 idx (by decide) (by decide) (Nat.le_refl _)
         none (some (.publicKey idx)) _ (by
           simp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
-          rw [decodeInt64Field_at ByteArray.empty ByteArray.empty _ 2 idx (Nat.le_refl _)])]
+          rw [decodeInt64Field_at pre post _ 2 idx (Nat.le_refl _)])]
       rw [decodeFields_empty]; rfl
 
-theorem mapKey_roundtrip (k : MapKey) (limits : DecodeLimits := {})
-    (hlim : (encodeMapKey k).size ≤ limits.maxMessageSize) :
-    decodeMapKey (encodeMapKey k) limits = .ok k := by
-  refine decodeTopLevel_of_slice limits _ _ k hlim ?_
+theorem decodeMapKeySlice_encodeMapKey (depth : Nat) (pre post : ByteArray) (k : MapKey) :
+    decodeMapKeySlice depth (pre ++ encodeMapKey k ++ post) pre.size
+      (pre.size + (encodeMapKey k).size) = .ok k := by
   cases k with
   | integer v =>
       unfold decodeMapKeySlice encodeMapKey
-      rw [step_fieldInt64 ByteArray.empty ByteArray.empty _ 1 v (by decide) (by decide) (Nat.le_refl _)
+      rw [step_fieldInt64 pre post _ 1 v (by decide) (by decide) (Nat.le_refl _)
         none (some (.integer v)) _ (by
           simp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
-          rw [decodeInt64Field_at ByteArray.empty ByteArray.empty _ 1 v (Nat.le_refl _)])]
+          rw [decodeInt64Field_at pre post _ 1 v (Nat.le_refl _)])]
       rw [decodeFields_empty]; rfl
   | string sym =>
       unfold decodeMapKeySlice encodeMapKey
-      rw [step_fieldVarint ByteArray.empty ByteArray.empty _ 2 sym (by decide) (by decide) (Nat.le_refl _)
+      rw [step_fieldVarint pre post _ 2 sym (by decide) (by decide) (Nat.le_refl _)
         none (some (.string sym)) _ (by
           simp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
-          rw [decodeVarintField_at ByteArray.empty ByteArray.empty _ 2 sym (Nat.le_refl _)])]
+          rw [decodeVarintField_at pre post _ 2 sym (Nat.le_refl _)])]
       rw [decodeFields_empty]; rfl
 
-theorem opUnary_roundtrip (u : OpUnary) (limits : DecodeLimits := {})
-    (hlim : (encodeOpUnary u).size ≤ limits.maxMessageSize) :
-    decodeOpUnary (encodeOpUnary u) limits = .ok u := by
-  refine decodeTopLevel_of_slice limits _ _ u hlim ?_
+theorem decodeOpUnarySlice_encodeOpUnary (depth : Nat) (pre post : ByteArray) (u : OpUnary) :
+    decodeOpUnarySlice depth (pre ++ encodeOpUnary u ++ post) pre.size
+      (pre.size + (encodeOpUnary u).size) = .ok u := by
   unfold decodeOpUnarySlice encodeOpUnary
   cases u with
   | ffi name =>
@@ -467,16 +465,35 @@ theorem opUnary_roundtrip (u : OpUnary) (limits : DecodeLimits := {})
   | _ =>
       simp only [opUnaryKindToUInt64, Bind.bind, Except.bind, decodeKindFfiFields_single]; rfl
 
-theorem opBinary_roundtrip (b : OpBinary) (limits : DecodeLimits := {})
-    (hlim : (encodeOpBinary b).size ≤ limits.maxMessageSize) :
-    decodeOpBinary (encodeOpBinary b) limits = .ok b := by
-  refine decodeTopLevel_of_slice limits _ _ b hlim ?_
+theorem decodeOpBinarySlice_encodeOpBinary (depth : Nat) (pre post : ByteArray) (b : OpBinary) :
+    decodeOpBinarySlice depth (pre ++ encodeOpBinary b ++ post) pre.size
+      (pre.size + (encodeOpBinary b).size) = .ok b := by
   unfold decodeOpBinarySlice encodeOpBinary
   cases b with
   | ffi name =>
       simp only [opBinaryKindToUInt64, Bind.bind, Except.bind, decodeKindFfiFields_pair]; rfl
   | _ =>
       simp only [opBinaryKindToUInt64, Bind.bind, Except.bind, decodeKindFfiFields_single]; rfl
+
+theorem scope_roundtrip (s : Scope) (limits : DecodeLimits := {})
+    (hlim : (encodeScope s).size ≤ limits.maxMessageSize) :
+    decodeScope (encodeScope s) limits = .ok s :=
+  decodeTopLevel_of_slice limits _ _ s hlim (decodeScopeSlice_encodeScope _ _ _ s)
+
+theorem mapKey_roundtrip (k : MapKey) (limits : DecodeLimits := {})
+    (hlim : (encodeMapKey k).size ≤ limits.maxMessageSize) :
+    decodeMapKey (encodeMapKey k) limits = .ok k :=
+  decodeTopLevel_of_slice limits _ _ k hlim (decodeMapKeySlice_encodeMapKey _ _ _ k)
+
+theorem opUnary_roundtrip (u : OpUnary) (limits : DecodeLimits := {})
+    (hlim : (encodeOpUnary u).size ≤ limits.maxMessageSize) :
+    decodeOpUnary (encodeOpUnary u) limits = .ok u :=
+  decodeTopLevel_of_slice limits _ _ u hlim (decodeOpUnarySlice_encodeOpUnary _ _ _ u)
+
+theorem opBinary_roundtrip (b : OpBinary) (limits : DecodeLimits := {})
+    (hlim : (encodeOpBinary b).size ≤ limits.maxMessageSize) :
+    decodeOpBinary (encodeOpBinary b) limits = .ok b :=
+  decodeTopLevel_of_slice limits _ _ b hlim (decodeOpBinarySlice_encodeOpBinary _ _ _ b)
 
 theorem thirdPartyBlockContents_roundtrip (c : ThirdPartyBlockContents) (limits : DecodeLimits := {})
     (hd : 2 ≤ limits.maxDepth)
