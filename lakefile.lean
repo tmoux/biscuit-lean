@@ -11,10 +11,10 @@ package «biscuit» where
   ]
 
 require VCVio from git
-  "https://github.com/Verified-zkEVM/VCVio" @ "073e59978305204e5fcf62d76845fdca54c1d06e"
+  "https://github.com/Verified-zkEVM/VCVio" @ "f245a817ec6f5b1ad38ac024786bdaedcb8cdfac"
 
 require Regex from git
-  "https://github.com/pandaman64/lean-regex" @ "94d147ce899f598322aa339d1bf4099487801901" / "regex"
+  "https://github.com/pandaman64/lean-regex" @ "7527bc804ca12c9d8ec466518ba76c7ab41afd36" / "regex"
 
 require lasp from git
   "https://github.com/tmoux/lasp" @ "3bad58ab63c36548e0e11e52b0aac0b111508850"

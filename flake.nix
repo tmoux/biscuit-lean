@@ -8,13 +8,13 @@
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
 
-      # Official Lean 4.36.0 binary (replace with `pkgs.lean4` once nixpkgs bumps from 4.35.0)
+      # Official Lean 4.37.0 binary
       lean4 = pkgs.stdenv.mkDerivation {
         pname = "lean4";
-        version = "4.36.0";
+        version = "4.37.0";
         src = pkgs.fetchurl {
-          url = "https://github.com/leanprover/lean4/releases/download/v4.36.0/lean-4.36.0-linux.tar.zst";
-          hash = "sha256-K3qx7YuS0uar+vQTRII7UQBk28nAJgysc+tJarLepus=";
+          url = "https://github.com/leanprover/lean4/releases/download/v4.37.0/lean-4.37.0-linux.tar.zst";
+          hash = "sha256-e4CN9gmFkafzzh1HPnptVQQ2g/yfs1JC23RM6HHyWkM=";
         };
         nativeBuildInputs = [ pkgs.zstd pkgs.autoPatchelfHook pkgs.makeWrapper ];
         buildInputs = [ pkgs.stdenv.cc.cc.lib pkgs.zlib ];
