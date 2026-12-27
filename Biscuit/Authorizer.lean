@@ -244,22 +244,22 @@ def validateBlockSymbols (blockSt : SymbolTable) (blk : Protobuf.Block) :
 
 /-! ### Block Version Feature Gating -/
 
-private def maxVer (a b : UInt32) : UInt32 := if a >= b then a else b
+def maxVer (a b : UInt32) : UInt32 := if a >= b then a else b
 
 mutual
-  private def minVersionForTerm : Term → UInt32
+  def minVersionForTerm : Term → UInt32
     | .null => 6
     | .set (.mk elems) => minVersionForTermList elems
     | _ => 3
   termination_by t => sizeOf t
 
-  private def minVersionForTermList : List Term → UInt32
+  def minVersionForTermList : List Term → UInt32
     | [] => 3
     | t :: ts => maxVer (minVersionForTerm t) (minVersionForTermList ts)
   termination_by l => sizeOf l
 end
 
-private def minVersionForOp : Op → UInt32
+def minVersionForOp : Op → UInt32
   | .value t => minVersionForTerm t
   | .unary .typeOf | .unary (.ffi _) => 6
   | .unary _ => 3
@@ -270,17 +270,17 @@ private def minVersionForOp : Op → UInt32
   | .binary _ => 3
   | .closure _ _ => 6
 
-private def minVersionForPredicate (p : Predicate) : UInt32 :=
+def minVersionForPredicate (p : Predicate) : UInt32 :=
   p.terms.foldl (init := 3) fun acc t => maxVer acc (minVersionForTerm t)
 
-private def minVersionForRule (r : Rule) : UInt32 :=
+def minVersionForRule (r : Rule) : UInt32 :=
   let v := minVersionForPredicate r.head
   let v := r.body.foldl (init := v) fun acc p => maxVer acc (minVersionForPredicate p)
   let v := r.expressions.foldl (init := v) fun acc e =>
     e.ops.foldl (init := acc) fun a op => maxVer a (minVersionForOp op)
   if r.scopes.isEmpty then v else maxVer v 4
 
-private def minVersionForCheck (c : Check) : UInt32 :=
+def minVersionForCheck (c : Check) : UInt32 :=
   let base : UInt32 := match c.kind with
     | .one    => 3
     | .all    => 4
@@ -302,26 +302,37 @@ def validateBlockVersion (blockIdx : Nat) (isThirdParty : Bool) (blk : Protobuf.
   if ver < minVersionForBlock isThirdParty blk then
     throw (.unsupportedBlockVersion blockIdx ver)
 
-def validateBlockAst (blockIdx : Nat) (blk : Protobuf.Block) : Except AuthError Unit := do
-  for h : j in [0 : blk.facts.size] do
-    if let .error e := blk.facts[j].validate then
-      throw (.invalidBlockFact blockIdx j e)
-  for h : j in [0 : blk.rules.size] do
-    let r := blk.rules[j]
-    if let .error e := r.validate then
-      throw (.invalidBlockRule blockIdx j r e)
-  for h : j in [0 : blk.checks.size] do
-    if let .error e := blk.checks[j].validate then
-      throw (.invalidBlockCheck blockIdx j e)
+/-- Validate every element of `xs` in order, passing its index to `check`. -/
+def validateArrayIdx {α ε : Type} (xs : Array α) (check : Nat → α → Except ε Unit) : Except ε Unit :=
+  go 0 xs.toList
+where
+  go (i : Nat) : List α → Except ε Unit
+    | []      => .ok ()
+    | x :: xs => do check i x; go (i + 1) xs
 
-private def validateAuthorizerItems (scopes : Array Scope) (facts : Array Fact)
+def validateBlockAst (blockIdx : Nat) (blk : Protobuf.Block) : Except AuthError Unit := do
+  validateArrayIdx blk.facts fun j f =>
+    match f.validate with
+    | .ok ()   => pure ()
+    | .error e => throw (.invalidBlockFact blockIdx j e)
+  validateArrayIdx blk.rules fun j r =>
+    match r.validate with
+    | .ok ()   => pure ()
+    | .error e => throw (.invalidBlockRule blockIdx j r e)
+  validateArrayIdx blk.checks fun j c =>
+    match c.validate with
+    | .ok ()   => pure ()
+    | .error e => throw (.invalidBlockCheck blockIdx j e)
+
+def validateAuthorizerItems (scopes : Array Scope) (facts : Array Fact)
     (rules : Array Rule) (checks : Array Check) (policies : Array Policy) : Except AuthError Unit := do
   if scopes.any (fun s => s == .previous) then
     throw .invalidAuthorizerScope
   validateBlockAst 0 { facts, rules, checks }
-  for h : j in [0 : policies.size] do
-    if let .error e := policies[j].validate then
-      throw (.invalidPolicy j e)
+  validateArrayIdx policies fun j p =>
+    match p.validate with
+    | .ok ()   => pure ()
+    | .error e => throw (.invalidPolicy j e)
 
 /-! ### High-Level Token Construction, Parsing, Attenuation, Third-Party & Sealing -/
 
@@ -375,7 +386,7 @@ def parseToken {m : Type → Type} [Monad m] (suite : SignatureSuite m)
       SymbolTable.empty (Array.mkEmpty (1 + raw.blocks.size))
   pure { raw, rootAlg := some rootPk.algorithm, symbols := tokenSt, blocks := decodedBlocks }
 
-private def liftCrypto {m : Type → Type} [Monad m] {α : Type}
+def liftCrypto {m : Type → Type} [Monad m] {α : Type}
     (act : m (Except CryptoError α)) : ExceptT AuthError m α :=
   ExceptT.mk (do
     match ← act with
@@ -611,7 +622,7 @@ def allScopedChecks (auth : Authorizer) : Array ScopedCheck :=
       { origin := .block i, checkIndex := j, check := c, blockScopes := blk.scopes }
     (out ++ blkChecks, i + 1)).1
 
-private def lookupCheck (auth : Authorizer) (origin : Origin) (checkIndex : Nat) : Check :=
+def lookupCheck (auth : Authorizer) (origin : Origin) (checkIndex : Nat) : Check :=
   match origin with
   | .authorizer => auth.checks[checkIndex]?.getD { queries := #[] }
   | .block i =>
@@ -812,18 +823,20 @@ def addPoliciesBytes (auth : Authorizer) (bytes : ByteArray) (decodeLimits : Dec
 
 /-! ### `AuthorizerSnapshot` Serialization -/
 
-private def groupFactsByOrigin (tfs : Array TaggedFact) : Array GeneratedFacts := Id.run do
-  let mut groups : Array GeneratedFacts := #[]
-  for tf in tfs do
-    let origs := canonicalizeOrigins tf.origins
-    match groups.findIdx? (fun g => g.origins == origs) with
-    | some idx =>
-        if h : idx < groups.size then
-          let g := groups[idx]
-          groups := groups.set idx { g with facts := g.facts.push tf.fact }
-    | none =>
-        groups := groups.push { origins := origs, facts := #[tf.fact] }
-  return groups
+def insertGroupedFact (groups : Array GeneratedFacts) (tf : TaggedFact) : Array GeneratedFacts :=
+  let origs := canonicalizeOrigins tf.origins
+  match groups.findIdx? (fun g => g.origins == origs) with
+  | some idx =>
+      if h : idx < groups.size then
+        let g := groups[idx]
+        groups.set idx { g with facts := g.facts.push tf.fact }
+      else
+        groups
+  | none =>
+      groups.push { origins := origs, facts := #[tf.fact] }
+
+def groupFactsByOrigin (tfs : Array TaggedFact) : Array GeneratedFacts :=
+  tfs.foldl insertGroupedFact #[]
 
 def toSnapshot (auth : Authorizer) : AuthorizerSnapshot :=
   let snapBlocks := auth.tokenBlocks.map fun b => {
@@ -861,6 +874,70 @@ def toSnapshot (auth : Authorizer) : AuthorizerSnapshot :=
 def toSnapshotBytes (auth : Authorizer) : ByteArray :=
   encodeAuthorizerSnapshot auth.toSnapshot
 
+def loadSnapshotBlock (st : SymbolTable) (i : Nat) (sb : SnapshotBlock) :
+    Except AuthError LoadedBlock := do
+  let blk : Protobuf.Block := {
+    context := sb.context
+    version := sb.version
+    facts := sb.facts
+    rules := sb.rules
+    checks := sb.checks
+    scope := sb.scope
+  }
+  if sb.version.isSome then
+    validateBlockVersion i sb.externalKey.isSome blk
+  validateBlockAst i blk
+  if let .error e := validateBlockSymbols st blk then
+    throw (.symbol e)
+  pure {
+    context := sb.context
+    version := sb.version.getD minBlockVersion
+    facts := sb.facts
+    rules := sb.rules
+    checks := sb.checks
+    scopes := sb.scope
+    externalKey := sb.externalKey
+  }
+
+def loadSnapshotBlocksLoop (st : SymbolTable) (i : Nat) :
+    List SnapshotBlock → Array LoadedBlock → Except AuthError (Array LoadedBlock)
+  | [], acc => pure acc
+  | sb :: rest, acc => do
+      let lb ← loadSnapshotBlock st i sb
+      loadSnapshotBlocksLoop st (i + 1) rest (acc.push lb)
+
+def validateGeneratedOrigins (numBlocks : Nat) (origins : Array Origin) :
+    Except AuthError Unit :=
+  origins.foldlM (init := ()) fun _ o =>
+    match o with
+    | .block k =>
+        if k ≥ numBlocks then
+          throw (.decode (.invalidOrigin s!"GeneratedFacts block origin {k} out of bounds ({numBlocks})"))
+        else
+          pure ()
+    | .authorizer => pure ()
+
+def loadGeneratedFactList (st : SymbolTable) (origins : Array Origin) (j : Nat) :
+    List Fact → World → Except AuthError World
+  | [], acc => pure acc
+  | f :: rest, acc => do
+      if let .error e := f.validate then
+        throw (.invalidBlockFact 0 j e)
+      if let .error e := (remapFact st f).run st then
+        throw (.symbol e)
+      loadGeneratedFactList st origins (j + 1) rest (acc.addTaggedFact { origins, fact := f })
+
+def loadGeneratedFactGroup (st : SymbolTable) (numBlocks : Nat)
+    (w : World) (gf : GeneratedFacts) : Except AuthError World := do
+  if gf.origins.isEmpty then
+    throw (.decode (.invalidOrigin "GeneratedFacts.origins cannot be empty"))
+  validateGeneratedOrigins numBlocks gf.origins
+  loadGeneratedFactList st gf.origins 0 gf.facts.toList w
+
+def loadGeneratedFacts (st : SymbolTable) (numBlocks : Nat)
+    (w0 : World) (gfs : Array GeneratedFacts) : Except AuthError World :=
+  gfs.foldlM (loadGeneratedFactGroup st numBlocks) w0
+
 def fromSnapshot (snap : AuthorizerSnapshot) : Except AuthError Authorizer := do
   let w := snap.world
   if w.blocks.size ≥ UInt32.size then
@@ -879,50 +956,13 @@ def fromSnapshot (snap : AuthorizerSnapshot) : Except AuthError Authorizer := do
     pure ()
   if let .error e := authCheckSym.run st then
     throw (.symbol e)
-  let mut blocks : Array LoadedBlock := Array.mkEmpty w.blocks.size
-  for h : i in [0 : w.blocks.size] do
-    let sb := w.blocks[i]
-    let blk : Protobuf.Block := {
-      context := sb.context
-      version := sb.version
-      facts := sb.facts
-      rules := sb.rules
-      checks := sb.checks
-      scope := sb.scope
-    }
-    if sb.version.isSome then
-      validateBlockVersion i sb.externalKey.isSome blk
-    validateBlockAst i blk
-    if let .error e := validateBlockSymbols st blk then
-      throw (.symbol e)
-    blocks := blocks.push {
-      context := sb.context
-      version := sb.version.getD minBlockVersion
-      facts := sb.facts
-      rules := sb.rules
-      checks := sb.checks
-      scopes := sb.scope
-      externalKey := sb.externalKey
-    }
-  let mut world : World := {
+  let blocks ← loadSnapshotBlocksLoop st 0 w.blocks.toList (Array.mkEmpty w.blocks.size)
+  let world0 : World := {
     facts := #[]
     iterations := w.iterations
     steps := snap.elapsedSteps.getD 0
   }
-  for gf in w.generatedFacts do
-    if gf.origins.isEmpty then
-      throw (.decode (.invalidOrigin "GeneratedFacts.origins cannot be empty"))
-    for o in gf.origins do
-      if let .block k := o then
-        if k ≥ w.blocks.size then
-          throw (.decode (.invalidOrigin s!"GeneratedFacts block origin {k} out of bounds ({w.blocks.size})"))
-    for h : j in [0 : gf.facts.size] do
-      let f := gf.facts[j]
-      if let .error e := f.validate then
-        throw (.invalidBlockFact 0 j e)
-      if let .error e := (remapFact st f).run st then
-        throw (.symbol e)
-      world := world.addTaggedFact { origins := gf.origins, fact := f }
+  let world ← loadGeneratedFacts st w.blocks.size world0 w.generatedFacts
   let effLimits := { snap.limits with maxSteps := some (snap.limits.maxSteps.getD RunLimits.defaultMaxSteps) }
   let allRulesEmpty := w.authorizerBlock.rules.isEmpty && blocks.all (·.rules.isEmpty)
   let hasAllBaseFacts :=

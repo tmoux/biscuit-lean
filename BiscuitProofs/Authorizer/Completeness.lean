@@ -3,6 +3,7 @@ import BiscuitProofs.Crypto.VerifySpec
 import BiscuitProofs.Format.CodecSoundness
 import BiscuitProofs.Datalog.Common
 import BiscuitProofs.Datalog.SymbolInvariance
+import BiscuitProofs.Authorizer.Common
 
 /-!
 # Token Builder Correctness & End-to-End Completeness (`BiscuitProofs.Authorizer.Completeness`)
@@ -37,528 +38,6 @@ open OracleSpec OracleComp
 
 /-- A `RemapM` computation succeeds on `dst` iff a pure `dst`-independent proposition `P` holds,
     and whenever it succeeds it extends `dst` append-only for both strings and public keys. -/
-private def RemapValid {α : Type} (m : RemapM α) (P : Prop) : Prop :=
-  ∀ dst,
-    (∀ a dst', m.run dst = .ok (a, dst') → P ∧ SymbolTableExtendsFull dst dst') ∧
-    (P → ∃ a dst', m.run dst = .ok (a, dst'))
-
-private theorem remapValid_pure {α : Type} (a : α) : RemapValid (pure a) True := by
-  intro dst
-  refine ⟨fun _ dst' h => ?_, fun _ => ⟨a, dst, rfl⟩⟩
-  simp only [pure, StateT.pure, Except.pure, StateT.run, Except.ok.injEq, Prod.mk.injEq] at h
-  rw [← h.2]; exact ⟨trivial, SymbolTableExtendsFull.refl _⟩
-
-private theorem remapValid_bind {α β : Type} {m : RemapM α} {f : α → RemapM β}
-    {P Q : Prop} (hm : RemapValid m P) (hf : ∀ a, RemapValid (f a) Q) :
-    RemapValid (m >>= f) (P ∧ Q) := by
-  intro dst
-  refine ⟨fun b dst'' h => ?_, fun ⟨hp, hq⟩ => ?_⟩
-  · change (m.run dst >>= fun p => (f p.1).run p.2) = .ok (b, dst'') at h
-    cases h1 : m.run dst with
-    | error _ => rw [h1] at h; cases h
-    | ok p =>
-        rw [h1] at h
-        obtain ⟨hp, he1⟩ := (hm dst).1 p.1 p.2 h1
-        obtain ⟨hq, he2⟩ := (hf p.1 p.2).1 b dst'' h
-        exact ⟨⟨hp, hq⟩, he1.trans he2⟩
-  · obtain ⟨a, mid, h1⟩ := (hm dst).2 hp
-    obtain ⟨b, dst', h2⟩ := (hf a mid).2 hq
-    refine ⟨b, dst', ?_⟩
-    change (m.run dst >>= fun p => (f p.1).run p.2) = .ok (b, dst')
-    rw [h1]; exact h2
-
-private theorem remapValid_map {α β : Type} (g : α → β) {m : RemapM α} {P : Prop}
-    (hm : RemapValid m P) : RemapValid (g <$> m) P := by
-  intro dst
-  refine ⟨fun b dst' h => ?_, fun hp => ?_⟩
-  · change (m.run dst >>= fun p => pure (g p.1, p.2)) = .ok (b, dst') at h
-    cases h1 : m.run dst with
-    | error _ => rw [h1] at h; cases h
-    | ok p =>
-        rw [h1] at h
-        simp only [bind, Except.bind, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
-        rw [← h.2]; exact (hm dst).1 p.1 p.2 h1
-  · obtain ⟨a, dst', h1⟩ := (hm dst).2 hp
-    refine ⟨g a, dst', ?_⟩
-    change (m.run dst >>= fun p => pure (g p.1, p.2)) = .ok (g a, dst')
-    rw [h1]; rfl
-
-private theorem remapValid_iff {α : Type} {m : RemapM α} {P Q : Prop}
-    (hm : RemapValid m P) (hiff : P ↔ Q) : RemapValid m Q := by
-  intro dst
-  exact ⟨fun a dst' h => ⟨hiff.mp ((hm dst).1 a dst' h).1, ((hm dst).1 a dst' h).2⟩,
-    fun hq => (hm dst).2 (hiff.mpr hq)⟩
-
-private theorem remapValid_listMapM {α β : Type} (f : α → RemapM β) (P : α → Prop)
-    (hf : ∀ a, RemapValid (f a) (P a)) (xs : List α) :
-    RemapValid (xs.mapM f) (∀ x ∈ xs, P x) := by
-  induction xs with
-  | nil =>
-      exact remapValid_iff (remapValid_pure ([] : List β)) (by simp)
-  | cons x rest ih =>
-      have hstep : RemapValid (f x >>= fun b => (b :: ·) <$> rest.mapM f)
-          (P x ∧ ∀ y ∈ rest, P y) :=
-        remapValid_bind (hf x) (fun b => remapValid_map (b :: ·) ih)
-      have heq : (x :: rest).mapM f = (f x >>= fun b => (b :: ·) <$> rest.mapM f) := by
-        rw [List.mapM_cons]
-        simp only [map_eq_pure_bind]
-      rw [heq]
-      exact remapValid_iff hstep ⟨fun ⟨hx, hr⟩ y hy => by
-        rcases List.mem_cons.mp hy with rfl | hm
-        · exact hx
-        · exact hr y hm,
-        fun hall => ⟨hall x (List.mem_cons_self ..),
-          fun y hy => hall y (List.mem_cons_of_mem x hy)⟩⟩
-
-private theorem remapValid_arrayMapM {α β : Type} (f : α → RemapM β) (P : α → Prop)
-    (hf : ∀ a, RemapValid (f a) (P a)) (xs : Array α) :
-    RemapValid (xs.mapM f) (∀ x ∈ xs.toList, P x) := by
-  rw [Array.mapM_eq_mapM_toList]
-  exact remapValid_map List.toArray (remapValid_listMapM f P hf xs.toList)
-
-private theorem remapSym_valid (src : SymbolTable) (idx : UInt64) :
-    RemapValid (remapSym src idx) (src.resolve? idx).isSome := by
-  intro dst
-  unfold remapSym SymbolTable.resolve
-  cases hr : src.resolve? idx with
-  | none =>
-      refine ⟨fun _ _ h => ?_, fun h => by simp at h⟩
-      simp only [bind, StateT.bind, StateT.run, Except.bind, throw, throwThe,
-        MonadExceptOf.throw] at h
-      cases h
-  | some s =>
-      refine ⟨fun _ dst' h => ?_, fun _ => ?_⟩
-      · simp only [bind, StateT.bind, StateT.run, Except.bind, pure, StateT.pure, Except.pure,
-          get, set, getThe, MonadStateOf.get, MonadStateOf.set, StateT.get, StateT.set,
-          Except.ok.injEq, Prod.mk.injEq] at h
-        rw [← h.2]; exact ⟨rfl, SymbolTableExtendsFull.intern dst s⟩
-      · refine ⟨(dst.intern s).2, (dst.intern s).1, ?_⟩
-        simp only [bind, StateT.bind, StateT.run, Except.bind, pure, StateT.pure, Except.pure,
-          get, set, getThe, MonadStateOf.get, MonadStateOf.set, StateT.get, StateT.set]
-
-private theorem remapVar_valid (src : SymbolTable) (id : UInt32) :
-    RemapValid (remapVar src id) ((src.resolve? id.toUInt64).isSome ∨ id.toNat < defaultSymbolOffset) := by
-  intro dst
-  unfold remapVar
-  cases hr : src.resolve? id.toUInt64 with
-  | none =>
-      simp only [Option.isSome_none, Bool.false_eq_true, false_or]
-      by_cases hlt : id.toNat < defaultSymbolOffset
-      · simp only [hlt, ↓reduceIte]
-        refine ⟨fun _ dst' h => ?_, fun _ => ⟨id, dst, rfl⟩⟩
-        simp only [pure, StateT.pure, Except.pure, StateT.run, Except.ok.injEq, Prod.mk.injEq] at h
-        rw [← h.2]; exact ⟨trivial, SymbolTableExtendsFull.refl _⟩
-      · simp only [hlt, ↓reduceIte]
-        refine ⟨fun _ _ h => ?_, fun h => False.elim h⟩
-        simp only [throw, throwThe, MonadExceptOf.throw, StateT.run] at h
-        cases h
-  | some s =>
-      simp only [Option.isSome_some, true_or]
-      refine ⟨fun _ dst' h => ?_, fun _ => ?_⟩
-      · simp only [bind, StateT.bind, StateT.run, Except.bind, pure, StateT.pure, Except.pure,
-          get, set, getThe, MonadStateOf.get, MonadStateOf.set, StateT.get, StateT.set,
-          Except.ok.injEq, Prod.mk.injEq] at h
-        rw [← h.2]; exact ⟨trivial, SymbolTableExtendsFull.intern dst s⟩
-      · refine ⟨(dst.intern s).2.toUInt32, (dst.intern s).1, ?_⟩
-        simp only [bind, StateT.bind, StateT.run, Except.bind, pure, StateT.pure, Except.pure,
-          get, set, getThe, MonadStateOf.get, MonadStateOf.set, StateT.get, StateT.set]
-
-private theorem remapPublicKeyIdx_valid (src : SymbolTable) (pkIdx : Int64) :
-    RemapValid (remapPublicKeyIdx src pkIdx)
-      (¬ pkIdx.toInt < 0 ∧ (src.resolvePublicKey? pkIdx.toInt.toNat).isSome) := by
-  intro dst
-  unfold remapPublicKeyIdx SymbolTable.resolvePublicKey
-  by_cases hneg : pkIdx.toInt < 0
-  · simp only [hneg, not_true_eq_false, false_and, ↓reduceIte]
-    refine ⟨fun _ _ h => ?_, fun h => False.elim h⟩
-    simp only [bind, StateT.bind, StateT.run, Except.bind, throw, throwThe,
-      MonadExceptOf.throw] at h
-    cases h
-  · simp only [hneg, not_false_eq_true, true_and, ↓reduceIte]
-    cases hr : src.resolvePublicKey? pkIdx.toInt.toNat with
-    | none =>
-        refine ⟨fun _ _ h => ?_, fun h => by simp at h⟩
-        simp only [bind, StateT.bind, StateT.run, Except.bind, pure, StateT.pure, Except.pure,
-          throw, throwThe, MonadExceptOf.throw] at h
-        cases h
-    | some pk =>
-        refine ⟨fun _ dst' h => ?_, fun _ => ?_⟩
-        · simp only [bind, StateT.bind, StateT.run, Except.bind, pure, StateT.pure, Except.pure,
-            get, set, getThe, MonadStateOf.get, MonadStateOf.set, StateT.get, StateT.set,
-            Except.ok.injEq, Prod.mk.injEq] at h
-          rw [← h.2]; exact ⟨rfl, SymbolTableExtendsFull.internPublicKey dst pk⟩
-        · refine ⟨Int64.ofNat (dst.internPublicKey pk).2, (dst.internPublicKey pk).1, ?_⟩
-          simp only [bind, StateT.bind, StateT.run, Except.bind, pure, StateT.pure, Except.pure,
-            get, set, getThe, MonadStateOf.get, MonadStateOf.set, StateT.get, StateT.set]
-
-private def ScopeValid (src : SymbolTable) : Scope → Prop
-  | .authority     => True
-  | .previous      => True
-  | .publicKey idx => ¬ idx.toInt < 0 ∧ (src.resolvePublicKey? idx.toInt.toNat).isSome
-
-private theorem remapScope_valid (src : SymbolTable) (s : Scope) :
-    RemapValid (remapScope src s) (ScopeValid src s) := by
-  cases s with
-  | authority     => exact remapValid_pure Scope.authority
-  | previous      => exact remapValid_pure Scope.previous
-  | publicKey idx => exact remapValid_map Scope.publicKey (remapPublicKeyIdx_valid src idx)
-
-private def MapKeyValid (src : SymbolTable) : MapKey → Prop
-  | .integer _  => True
-  | .string sym => (src.resolve? sym).isSome
-
-private theorem remapMapKey_valid (src : SymbolTable) (k : MapKey) :
-    RemapValid (remapMapKey src k) (MapKeyValid src k) := by
-  cases k with
-  | integer v  => exact remapValid_pure (MapKey.integer v)
-  | string sym => exact remapValid_map MapKey.string (remapSym_valid src sym)
-
-mutual
-  private def TermValid (src : SymbolTable) : Term → Prop
-    | .variable id    => (src.resolve? id.toUInt64).isSome ∨ id.toNat < defaultSymbolOffset
-    | .string sym     => (src.resolve? sym).isSome
-    | .set (.mk xs)   => TermListValid src xs
-    | .array (.mk xs) => TermListValid src xs
-    | .map (.mk xs)   => MapEntriesValid src xs
-    | _               => True
-
-  private def TermListValid (src : SymbolTable) : List Term → Prop
-    | []      => True
-    | x :: xs => TermValid src x ∧ TermListValid src xs
-
-  private def MapEntriesValid (src : SymbolTable) : List (MapKey × Term) → Prop
-    | []           => True
-    | (k, v) :: xs => MapKeyValid src k ∧ TermValid src v ∧ MapEntriesValid src xs
-end
-
-mutual
-  private theorem remapTerm_valid (src : SymbolTable) :
-      (t : Term) → RemapValid (remapTerm src t) (TermValid src t)
-    | .variable id    => by unfold remapTerm TermValid; exact remapValid_map Term.variable (remapVar_valid src id)
-    | .integer v      => by unfold remapTerm TermValid; exact remapValid_pure (Term.integer v)
-    | .string sym     => by unfold remapTerm TermValid; exact remapValid_map Term.string (remapSym_valid src sym)
-    | .date ts        => by unfold remapTerm TermValid; exact remapValid_pure (Term.date ts)
-    | .bytes bs       => by unfold remapTerm TermValid; exact remapValid_pure (Term.bytes bs)
-    | .bool b         => by unfold remapTerm TermValid; exact remapValid_pure (Term.bool b)
-    | .null           => by unfold remapTerm TermValid; exact remapValid_pure Term.null
-    | .set (.mk xs)   => by unfold remapTerm TermValid; exact remapValid_map (Term.set ∘ List.toArray) (remapTermList_valid src xs)
-    | .array (.mk xs) => by unfold remapTerm TermValid; exact remapValid_map (Term.array ∘ List.toArray) (remapTermList_valid src xs)
-    | .map (.mk xs)   => by unfold remapTerm TermValid; exact remapValid_map (Term.map ∘ List.toArray) (remapMapEntries_valid src xs)
-  termination_by t => sizeOf t
-
-  private theorem remapTermList_valid (src : SymbolTable) :
-      (l : List Term) → RemapValid (remapTermList src l) (TermListValid src l)
-    | []      => by unfold remapTermList TermListValid; exact remapValid_pure ([] : List Term)
-    | x :: xs => by
-        unfold remapTermList TermListValid
-        exact remapValid_iff
-          (remapValid_bind (remapTerm_valid src x) fun x' =>
-            remapValid_bind (remapTermList_valid src xs) fun xs' =>
-              remapValid_pure (x' :: xs'))
-          (by simp)
-  termination_by l => sizeOf l
-
-  private theorem remapMapEntries_valid (src : SymbolTable) :
-      (l : List (MapKey × Term)) → RemapValid (remapMapEntries src l) (MapEntriesValid src l)
-    | []           => by unfold remapMapEntries MapEntriesValid; exact remapValid_pure ([] : List (MapKey × Term))
-    | (k, v) :: xs => by
-        unfold remapMapEntries MapEntriesValid
-        exact remapValid_iff
-          (remapValid_bind (remapMapKey_valid src k) fun k' =>
-            remapValid_bind (remapTerm_valid src v) fun v' =>
-              remapValid_bind (remapMapEntries_valid src xs) fun xs' =>
-                remapValid_pure ((k', v') :: xs'))
-          (by simp)
-  termination_by l => sizeOf l
-end
-
-private def PredicateValid (src : SymbolTable) (p : Predicate) : Prop :=
-  (src.resolve? p.name).isSome ∧ TermListValid src p.terms.toList
-
-private theorem remapPredicate_valid (src : SymbolTable) (p : Predicate) :
-    RemapValid (remapPredicate src p) (PredicateValid src p) := by
-  unfold remapPredicate PredicateValid
-  exact remapValid_iff
-    (remapValid_bind (remapSym_valid src p.name) fun n' =>
-      remapValid_bind (remapTermList_valid src p.terms.toList) fun ts' =>
-        remapValid_pure ({ name := n', terms := ts'.toArray } : Predicate))
-    (by simp)
-
-private def FactValid (src : SymbolTable) (f : Fact) : Prop :=
-  PredicateValid src f.predicate
-
-private theorem remapFact_valid (src : SymbolTable) (f : Fact) :
-    RemapValid (remapFact src f) (FactValid src f) := by
-  unfold remapFact FactValid
-  exact remapValid_iff
-    (remapValid_bind (remapPredicate_valid src f.predicate) fun p' =>
-      remapValid_pure ({ predicate := p' } : Fact))
-    (by simp)
-
-private def OpUnaryValid (src : SymbolTable) : OpUnary → Prop
-  | .ffi name => (src.resolve? name).isSome
-  | _         => True
-
-private theorem remapOpUnary_valid (src : SymbolTable) (u : OpUnary) :
-    RemapValid (remapOpUnary src u) (OpUnaryValid src u) := by
-  cases u with
-  | ffi name => exact remapValid_map OpUnary.ffi (remapSym_valid src name)
-  | negate   => exact remapValid_pure OpUnary.negate
-  | parens   => exact remapValid_pure OpUnary.parens
-  | length   => exact remapValid_pure OpUnary.length
-  | typeOf   => exact remapValid_pure OpUnary.typeOf
-
-private def OpBinaryValid (src : SymbolTable) : OpBinary → Prop
-  | .ffi name => (src.resolve? name).isSome
-  | _         => True
-
-private theorem remapOpBinary_valid (src : SymbolTable) (b : OpBinary) :
-    RemapValid (remapOpBinary src b) (OpBinaryValid src b) := by
-  cases b with
-  | ffi name => exact remapValid_map OpBinary.ffi (remapSym_valid src name)
-  | _        => exact remapValid_pure _
-
-mutual
-  private def OpValid (src : SymbolTable) : Op → Prop
-    | .value t             => TermValid src t
-    | .unary u             => OpUnaryValid src u
-    | .binary b            => OpBinaryValid src b
-    | .closure ps (.mk os) =>
-        (∀ p ∈ ps.toList, (src.resolve? p.toUInt64).isSome ∨ p.toNat < defaultSymbolOffset) ∧
-        OpListValid src os
-
-  private def OpListValid (src : SymbolTable) : List Op → Prop
-    | []        => True
-    | op :: ops => OpValid src op ∧ OpListValid src ops
-end
-
-mutual
-  private theorem remapOp_valid (src : SymbolTable) :
-      (op : Op) → RemapValid (remapOp src op) (OpValid src op)
-    | .value t             => by unfold remapOp OpValid; exact remapValid_map Op.value (remapTerm_valid src t)
-    | .unary u             => by unfold remapOp OpValid; exact remapValid_map Op.unary (remapOpUnary_valid src u)
-    | .binary b            => by unfold remapOp OpValid; exact remapValid_map Op.binary (remapOpBinary_valid src b)
-    | .closure ps (.mk os) => by
-        unfold remapOp OpValid
-        exact remapValid_iff
-          (remapValid_bind
-            (remapValid_arrayMapM (remapVar src)
-              (fun id => (src.resolve? id.toUInt64).isSome ∨ id.toNat < defaultSymbolOffset)
-              (remapVar_valid src) ps) fun ps' =>
-            remapValid_bind (remapOpList_valid src os) fun os' =>
-              remapValid_pure (Op.closure ps' os'.toArray))
-          (by simp)
-  termination_by op => sizeOf op
-
-  private theorem remapOpList_valid (src : SymbolTable) :
-      (l : List Op) → RemapValid (remapOpList src l) (OpListValid src l)
-    | []        => by unfold remapOpList OpListValid; exact remapValid_pure ([] : List Op)
-    | op :: ops => by
-        unfold remapOpList OpListValid
-        exact remapValid_iff
-          (remapValid_bind (remapOp_valid src op) fun op' =>
-            remapValid_bind (remapOpList_valid src ops) fun ops' =>
-              remapValid_pure (op' :: ops'))
-          (by simp)
-  termination_by l => sizeOf l
-end
-
-private def ExpressionValid (src : SymbolTable) (e : Expression) : Prop :=
-  OpListValid src e.ops.toList
-
-private theorem remapExpression_valid (src : SymbolTable) (e : Expression) :
-    RemapValid (remapExpression src e) (ExpressionValid src e) := by
-  unfold remapExpression ExpressionValid
-  exact remapValid_iff
-    (remapValid_bind (remapOpList_valid src e.ops.toList) fun ops' =>
-      remapValid_pure ({ ops := ops'.toArray } : Expression))
-    (by simp)
-
-private def RuleValid (src : SymbolTable) (r : Rule) : Prop :=
-  PredicateValid src r.head ∧
-  (∀ p ∈ r.body.toList, PredicateValid src p) ∧
-  (∀ e ∈ r.expressions.toList, ExpressionValid src e) ∧
-  (∀ s ∈ r.scopes.toList, ScopeValid src s)
-
-private theorem remapRule_valid (src : SymbolTable) (r : Rule) :
-    RemapValid (remapRule src r) (RuleValid src r) := by
-  unfold remapRule RuleValid
-  exact remapValid_iff
-    (remapValid_bind (remapPredicate_valid src r.head) fun head' =>
-      remapValid_bind (remapValid_arrayMapM (remapPredicate src) _ (remapPredicate_valid src) r.body) fun body' =>
-        remapValid_bind (remapValid_arrayMapM (remapExpression src) _ (remapExpression_valid src) r.expressions) fun exprs' =>
-          remapValid_bind (remapValid_arrayMapM (remapScope src) _ (remapScope_valid src) r.scopes) fun scopes' =>
-            remapValid_pure ({ head := head', body := body', expressions := exprs', scopes := scopes' } : Rule))
-    (by simp)
-
-private def CheckValid (src : SymbolTable) (c : Check) : Prop :=
-  ∀ q ∈ c.queries.toList, RuleValid src q
-
-private theorem remapCheck_valid (src : SymbolTable) (c : Check) :
-    RemapValid (remapCheck src c) (CheckValid src c) := by
-  unfold remapCheck CheckValid
-  exact remapValid_iff
-    (remapValid_bind (remapValid_arrayMapM (remapRule src) _ (remapRule_valid src) c.queries) fun qs' =>
-      remapValid_pure ({ c with queries := qs' } : Check))
-    (by simp)
-
-private def BlockSymsValid (src : SymbolTable) (blk : Protobuf.Block) : Prop :=
-  (∀ f ∈ blk.facts.toList, FactValid src f) ∧
-  (∀ r ∈ blk.rules.toList, RuleValid src r) ∧
-  (∀ c ∈ blk.checks.toList, CheckValid src c) ∧
-  (∀ s ∈ blk.scope.toList, ScopeValid src s)
-
-private theorem remapBlock_valid (src : SymbolTable) (blk : Protobuf.Block)
-    (extKey : Option PublicKey) :
-    RemapValid (remapBlock src blk extKey) (BlockSymsValid src blk) := by
-  unfold remapBlock BlockSymsValid
-  exact remapValid_iff
-    (remapValid_bind (remapValid_arrayMapM (remapFact src) _ (remapFact_valid src) blk.facts) fun facts' =>
-      remapValid_bind (remapValid_arrayMapM (remapRule src) _ (remapRule_valid src) blk.rules) fun rules' =>
-        remapValid_bind (remapValid_arrayMapM (remapCheck src) _ (remapCheck_valid src) blk.checks) fun checks' =>
-          remapValid_bind (remapValid_arrayMapM (remapScope src) _ (remapScope_valid src) blk.scope) fun scopes' =>
-            remapValid_pure ({
-              context := blk.context
-              version := blk.version.getD minBlockVersion
-              facts := facts'
-              rules := rules'
-              checks := checks'
-              scopes := scopes'
-              externalKey := extKey
-            } : LoadedBlock))
-    (by simp)
-
-/-- **Total symbol remapping**: if `validateBlockSymbols blockSt blk = .ok ()`, then
-    remapping `blk` into *any* destination symbol table `dstSt` (and any `extKey`) succeeds
-    and extends `dstSt` append-only for both strings and public keys. -/
-theorem remap_ok_of_validateBlockSymbols (blockSt : SymbolTable) (blk : Protobuf.Block)
-    (hval : validateBlockSymbols blockSt blk = .ok ())
-    (dstSt : SymbolTable) (extKey : Option PublicKey) :
-    ∃ blk' dstSt',
-      (remapBlock blockSt blk extKey).run dstSt = .ok (blk', dstSt') ∧
-      SymbolTableExtendsFull dstSt dstSt' := by
-  unfold validateBlockSymbols at hval
-  cases hr : (remapBlock blockSt blk none).run blockSt with
-  | error e => simp [hr, bind, Except.bind] at hval
-  | ok p =>
-      have hbv : BlockSymsValid blockSt blk := ((remapBlock_valid blockSt blk none blockSt).1 p.1 p.2 hr).1
-      obtain ⟨blk', dstSt', hr'⟩ := (remapBlock_valid blockSt blk extKey dstSt).2 hbv
-      exact ⟨blk', dstSt', hr', ((remapBlock_valid blockSt blk extKey dstSt).1 blk' dstSt' hr').2⟩
-
-/-- `validateBlockVersion` pass/fail outcome is independent of the error-reporting `blockIdx`. -/
-theorem validateBlockVersion_ok_indep_idx {i j : Nat} {is3p : Bool} {blk : Protobuf.Block}
-    (h : validateBlockVersion i is3p blk = .ok ()) :
-    validateBlockVersion j is3p blk = .ok () := by
-  unfold validateBlockVersion at h ⊢
-  dsimp only at h ⊢
-  split at h
-  · simp [throw, throwThe, MonadExceptOf.throw] at h
-  · rename_i h1
-    simp only [h1]
-    split at h
-    · simp [throw, throwThe, MonadExceptOf.throw] at h
-    · rename_i h2; simp [h2]
-
-private lemma list_forIn'_congr_ok {α : Type} (l : List α)
-    (f g : (a : α) → a ∈ l → Unit → Except AuthError (ForInStep Unit))
-    (hfg : ∀ a ha, (f a ha () = .ok (.yield ()) ↔ g a ha () = .ok (.yield ())) ∧
-                   (∀ u, f a ha () = .ok (.done u) → False) ∧
-                   (∀ u, g a ha () = .ok (.done u) → False))
-    (h : forIn' l () f = .ok ()) :
-    forIn' l () g = .ok () := by
-  induction l with
-  | nil => rfl
-  | cons x xs ih =>
-      rw [List.forIn'_cons] at h ⊢
-      cases hf : f x (List.mem_cons_self ..) () with
-      | error e => simp [hf, bind, Except.bind] at h
-      | ok step =>
-          cases step with
-          | done u => exact False.elim ((hfg x (List.mem_cons_self ..)).2.1 u hf)
-          | yield u =>
-              cases u
-              have hg : g x (List.mem_cons_self ..) () = .ok (.yield ()) :=
-                (hfg x (List.mem_cons_self ..)).1.mp hf
-              simp only [hf, hg, bind, Except.bind] at h ⊢
-              exact ih (fun a ha => f a (List.mem_cons_of_mem x ha))
-                (fun a ha => g a (List.mem_cons_of_mem x ha))
-                (fun a ha => hfg a (List.mem_cons_of_mem x ha)) h
-
-private lemma range_forIn'_indep_err (n : Nat)
-    (f g : (k : Nat) → k ∈ ([:n] : Std.Legacy.Range) → Unit → Except AuthError (ForInStep Unit))
-    (hfg : ∀ k hk,
-      (f k hk () = .ok (.yield ()) ↔ g k hk () = .ok (.yield ())) ∧
-      (∀ u, f k hk () = .ok (.done u) → False) ∧
-      (∀ u, g k hk () = .ok (.done u) → False))
-    (h : forIn' ([:n] : Std.Legacy.Range) () f = .ok ()) :
-    forIn' ([:n] : Std.Legacy.Range) () g = .ok () := by
-  rw [Std.Legacy.Range.forIn'_eq_forIn'_range'] at h ⊢
-  have hmem : ∀ a (ha : a ∈ List.range' 0 ([:n] : Std.Legacy.Range).size 1), a ∈ ([:n] : Std.Legacy.Range) := by
-    intro a ha
-    rw [List.mem_range'_1] at ha
-    simp only [Std.Legacy.Range.size, Nat.sub_zero, Nat.add_sub_cancel, Nat.div_one] at ha
-    refine ⟨?_, ?_, by simp [Nat.mod_one]⟩
-    · show 0 ≤ a; omega
-    · show a < n; omega
-  exact list_forIn'_congr_ok _ _ _
-    (fun a ha => hfg a (hmem a ha)) h
-
-private lemma range_forIn'_indep_err_contra (n : Nat) {e : AuthError}
-    (f g : (k : Nat) → k ∈ ([:n] : Std.Legacy.Range) → Unit → Except AuthError (ForInStep Unit))
-    (hfg : ∀ k hk,
-      (f k hk () = .ok (.yield ()) ↔ g k hk () = .ok (.yield ())) ∧
-      (∀ u, f k hk () = .ok (.done u) → False) ∧
-      (∀ u, g k hk () = .ok (.done u) → False))
-    (hf : forIn' ([:n] : Std.Legacy.Range) () f = .ok ())
-    (hg : forIn' ([:n] : Std.Legacy.Range) () g = .error e) : False := by
-  rw [range_forIn'_indep_err n f g hfg hf] at hg
-  cases hg
-
-/-- `validateBlockAst` pass/fail outcome is independent of the error-reporting `blockIdx`. -/
-theorem validateBlockAst_ok_indep_idx {i j : Nat} {blk : Protobuf.Block}
-    (h : validateBlockAst i blk = .ok ()) :
-    validateBlockAst j blk = .ok () := by
-  unfold validateBlockAst at h ⊢
-  simp only [Bind.bind, Except.bind] at h ⊢
-  split at h
-  · cases h
-  · rename_i u1 h1
-    cases u1
-    split
-    · rename_i e h1'
-      exact False.elim (range_forIn'_indep_err_contra blk.facts.size _ _
-        (fun k hk => by
-          cases (blk.facts[k]'(by have := hk.2.1; simpa using this)).validate <;>
-            simp [throw, throwThe, MonadExceptOf.throw, pure, Except.pure])
-        h1 h1')
-    · rename_i u1' _
-      cases u1'
-      split at h
-      · cases h
-      · rename_i u2 h2
-        cases u2
-        split
-        · rename_i e h2'
-          exact False.elim (range_forIn'_indep_err_contra blk.rules.size _ _
-            (fun k hk => by
-              cases (blk.rules[k]'(by have := hk.2.1; simpa using this)).validate <;>
-                simp [throw, throwThe, MonadExceptOf.throw, pure, Except.pure])
-            h2 h2')
-        · rename_i u2' _
-          cases u2'
-          split at h
-          · cases h
-          · rename_i u3 h3
-            cases u3
-            split
-            · rename_i e h3'
-              exact False.elim (range_forIn'_indep_err_contra blk.checks.size _ _
-                (fun k hk => by
-                  cases (blk.checks[k]'(by have := hk.2.1; simpa using this)).validate <;>
-                    simp [throw, throwThe, MonadExceptOf.throw, pure, Except.pure])
-                h3 h3')
-            · rfl
-
 private theorem parseSignedBlocksLoop_length_and_get (decodeLimits : DecodeLimits) :
     ∀ (sbs : List SignedBlock) (i : Nat) (tokenSt parseSt : SymbolTable)
       (acc outBlks : Array Protobuf.Block),
@@ -1096,42 +575,13 @@ theorem builtTokenValid_parseToken_and_addToken {ι : Type} {spec : OracleSpec �
 
 /-! ### 4. Preservation & Totality Across Every Token Builder API -/
 
--- Local tactic solely to unfold `private def Biscuit.liftCrypto` (from `Biscuit/Authorizer.lean`)
--- without modifying `Biscuit/Authorizer.lean`. Adds zero axioms; kernel checks every proof term.
-local elab "unfold_liftCrypto" : tactic => do
-  let n := Lean.Name.mkStr (Lean.Name.mkStr (Lean.Name.mkNum
-    (Lean.Name.mkStr (Lean.Name.mkStr (Lean.Name.mkStr .anonymous "_private") "Biscuit") "Authorizer") 0)
-    "Biscuit") "liftCrypto"
-  Lean.Elab.Tactic.liftMetaTactic fun g => do
-    let r ← Lean.Meta.unfold (← g.getType) n
-    return [← g.replaceTargetDefEq r.expr]
-
-private theorem map_liftCrypto_run {m : Type → Type} [Monad m] [LawfulMonad m] {α β : Type}
-    (act : m (Except CryptoError α)) (f : α → β) :
-    (act >>= fun r =>
-      match r with
-      | .ok a => pure (Except.ok a)
-      | .error e => pure (Except.error (AuthError.crypto e))) >>=
-    (fun r =>
-      match r with
-      | .ok a => pure (Except.ok (f a))
-      | .error e => pure (Except.error e)) =
-    (act >>= fun r =>
-      match r with
-      | .ok a => pure (Except.ok (f a))
-      | .error e => pure (Except.error (AuthError.crypto e))) := by
-  simp only [bind_assoc]
-  congr 1; funext r; cases r <;> simp
-
 private theorem sealToken_unfold (S : DeterministicSuite unifSpec) (tok : Token) :
     Biscuit.sealToken S.toSignatureSuite tok =
       (Crypto.«seal» S.toSignatureSuite tok.raw >>= fun r =>
         match r with
         | .ok raw' => pure (Except.ok { tok with raw := raw' })
         | .error e => pure (Except.error (AuthError.crypto e))) := by
-  simp only [Biscuit.sealToken, ExceptT.run_bind, ExceptT.run_pure]
-  unfold_liftCrypto
-  simp only [ExceptT.run, ExceptT.mk, bind_assoc]
+  simp only [Biscuit.sealToken, ExceptT.run_bind, ExceptT.run_pure, liftCrypto_run, bind_assoc]
   congr 1; funext r; cases r <;> simp
 
 private theorem createToken_unfold (S : DeterministicSuite unifSpec) (rootSk : SecretKey)
@@ -1156,21 +606,16 @@ private theorem createToken_unfold (S : DeterministicSuite unifSpec) (rootSk : S
                 | .error e => pure (.error (.crypto e)) := by
   unfold Biscuit.createToken
   cases hp : parseBlock authorityCode SymbolTable.empty params with
-  | error e =>
-      simp only [ExceptT.run_bind, ExceptT.run_mk, throw, throwThe, MonadExceptOf.throw, pure_bind]
+  | error e => simp [ExceptT.run_bind, ExceptT.run_mk, throw, throwThe, MonadExceptOf.throw]
   | ok parsed =>
       simp only [ExceptT.run_bind, ExceptT.run_pure, pure_bind]
-      set blk0 : Protobuf.Block := {
-        symbols := parsed.symbols.symbols, context, version := none,
-        facts := parsed.facts, rules := parsed.rules, checks := parsed.checks,
-        scope := parsed.scopes, publicKeys := parsed.symbols.publicKeys
-      }
-      cases hf : finalizeBuiltBlock 0 false SymbolTable.empty blk0 version with
-      | error e =>
-          simp only [liftM, monadLift, MonadLift.monadLift, ExceptT.run_mk, pure_bind]
+      cases hf : finalizeBuiltBlock 0 false SymbolTable.empty
+          { symbols := parsed.symbols.symbols, context, version := none,
+            facts := parsed.facts, rules := parsed.rules, checks := parsed.checks,
+            scope := parsed.scopes, publicKeys := parsed.symbols.publicKeys } version with
+      | error e => simp [liftM, monadLift, MonadLift.monadLift, ExceptT.run_mk]
       | ok pair =>
-          unfold_liftCrypto
-          simp only [liftM, monadLift, MonadLift.monadLift, ExceptT.run_mk, pure_bind, bind_assoc]
+          simp only [liftCrypto_run, liftM, monadLift, MonadLift.monadLift, ExceptT.run_mk, pure_bind, bind_assoc]
           congr 1; funext r; cases r <;> simp
 
 private theorem attenuateToken_unfold (S : DeterministicSuite unifSpec) (tok : Token)
@@ -1197,26 +642,20 @@ private theorem attenuateToken_unfold (S : DeterministicSuite unifSpec) (tok : T
                   | .error e => pure (.error (.crypto e)) := by
   unfold Biscuit.attenuateToken
   by_cases hlim : tok.blocks.size + 1 ≥ UInt32.size
-  · simp only [hlim, ↓reduceIte, ExceptT.run_bind, ExceptT.run_mk,
-      throw, throwThe, MonadExceptOf.throw, pure_bind]
+  · simp [hlim, ExceptT.run_bind, ExceptT.run_mk, throw, throwThe, MonadExceptOf.throw]
   · simp only [hlim, ↓reduceIte]
     cases hp : parseBlock blockCode tok.symbols params with
-    | error e =>
-        simp only [ExceptT.run_bind, ExceptT.run_mk, throw, throwThe, MonadExceptOf.throw, pure_bind]
+    | error e => simp [ExceptT.run_bind, ExceptT.run_mk, throw, throwThe, MonadExceptOf.throw]
     | ok parsed =>
         simp only [ExceptT.run_bind, ExceptT.run_pure, pure_bind]
-        set blk0 : Protobuf.Block := {
-          symbols := parsed.symbols.splitSymbolsFrom tok.symbols.currentSymbolOffset,
-          context, version := none, facts := parsed.facts, rules := parsed.rules,
-          checks := parsed.checks, scope := parsed.scopes,
-          publicKeys := parsed.symbols.splitPublicKeysFrom tok.symbols.currentPublicKeyOffset
-        }
-        cases hf : finalizeBuiltBlock tok.blocks.size false tok.symbols blk0 version with
-        | error e =>
-            simp only [liftM, monadLift, MonadLift.monadLift, ExceptT.run_mk, pure_bind]
+        cases hf : finalizeBuiltBlock tok.blocks.size false tok.symbols
+            { symbols := parsed.symbols.splitSymbolsFrom tok.symbols.currentSymbolOffset,
+              context, version := none, facts := parsed.facts, rules := parsed.rules,
+              checks := parsed.checks, scope := parsed.scopes,
+              publicKeys := parsed.symbols.splitPublicKeysFrom tok.symbols.currentPublicKeyOffset } version with
+        | error e => simp [liftM, monadLift, MonadLift.monadLift, ExceptT.run_mk]
         | ok pair =>
-            unfold_liftCrypto
-            simp only [liftM, monadLift, MonadLift.monadLift, ExceptT.run_mk, pure_bind, bind_assoc]
+            simp only [liftCrypto_run, liftM, monadLift, MonadLift.monadLift, ExceptT.run_mk, pure_bind, bind_assoc]
             congr 1; funext r; cases r <;> simp
 
 private theorem createThirdPartyBlock_unfold (S : DeterministicSuite unifSpec)
@@ -1240,21 +679,16 @@ private theorem createThirdPartyBlock_unfold (S : DeterministicSuite unifSpec)
                 | .error e => pure (.error (.crypto e)) := by
   unfold Biscuit.createThirdPartyBlock
   cases hp : parseBlock blockCode SymbolTable.empty params with
-  | error e =>
-      simp only [ExceptT.run_bind, ExceptT.run_mk, throw, throwThe, MonadExceptOf.throw, pure_bind]
+  | error e => simp [ExceptT.run_bind, ExceptT.run_mk, throw, throwThe, MonadExceptOf.throw]
   | ok parsed =>
       simp only [ExceptT.run_bind, pure_bind]
-      set blk0 : Protobuf.Block := {
-        symbols := parsed.symbols.symbols, context, version := none,
-        facts := parsed.facts, rules := parsed.rules, checks := parsed.checks,
-        scope := parsed.scopes, publicKeys := parsed.symbols.publicKeys
-      }
-      cases hf : finalizeBuiltBlock 1 true SymbolTable.empty blk0 version with
-      | error e =>
-          simp only [liftM, monadLift, MonadLift.monadLift, ExceptT.run_mk, pure_bind]
+      cases hf : finalizeBuiltBlock 1 true SymbolTable.empty
+          { symbols := parsed.symbols.symbols, context, version := none,
+            facts := parsed.facts, rules := parsed.rules, checks := parsed.checks,
+            scope := parsed.scopes, publicKeys := parsed.symbols.publicKeys } version with
+      | error e => simp [liftM, monadLift, MonadLift.monadLift, ExceptT.run_mk]
       | ok pair =>
-          unfold_liftCrypto
-          simp only [liftM, monadLift, MonadLift.monadLift, ExceptT.run_mk, pure_bind]
+          simp only [liftCrypto_run, liftM, monadLift, MonadLift.monadLift, ExceptT.run_mk, pure_bind]
           congr 1; funext r; cases r <;> rfl
 
 private theorem appendThirdPartyBlock_unfold (S : DeterministicSuite unifSpec)
@@ -1286,35 +720,28 @@ private theorem appendThirdPartyBlock_unfold (S : DeterministicSuite unifSpec)
                               | .error e => pure (.error (.crypto e)) := by
   unfold Biscuit.appendThirdPartyBlock
   by_cases hlim : tok.blocks.size + 1 ≥ UInt32.size
-  · simp only [hlim, ↓reduceIte, ExceptT.run_bind, ExceptT.run_mk,
-      throw, throwThe, MonadExceptOf.throw, pure_bind]
+  · simp [hlim, ExceptT.run_bind, ExceptT.run_mk, throw, throwThe, MonadExceptOf.throw]
   · simp only [hlim, ↓reduceIte]
     cases hd : decodeBlock contents.payload decodeLimits with
-    | error e =>
-        simp only [ExceptT.run_bind, ExceptT.run_mk, throw, throwThe, MonadExceptOf.throw, pure_bind]
+    | error e => simp [ExceptT.run_bind, ExceptT.run_mk, throw, throwThe, MonadExceptOf.throw]
     | ok blk =>
         simp only [ExceptT.run_bind, pure_bind]
         cases hv : validateBlockVersion tok.blocks.size true blk with
-        | error e =>
-            simp only [liftM, monadLift, MonadLift.monadLift, ExceptT.run_mk, pure_bind]
+        | error e => simp [liftM, monadLift, MonadLift.monadLift, ExceptT.run_mk]
         | ok _ =>
             simp only [liftM, monadLift, MonadLift.monadLift]
             cases hi : SymbolTable.isolated blk.symbols blk.publicKeys with
-            | error e =>
-                simp only [ExceptT.run_bind, ExceptT.run_mk, throw, throwThe, MonadExceptOf.throw, pure_bind]
+            | error e => simp [ExceptT.run_bind, ExceptT.run_mk, throw, throwThe, MonadExceptOf.throw]
             | ok localSt =>
                 simp only []
                 cases hvs : validateBlockSymbols localSt blk with
-                | error e =>
-                    simp only [ExceptT.run_bind, ExceptT.run_mk, throw, throwThe, MonadExceptOf.throw, pure_bind]
+                | error e => simp [ExceptT.run_bind, ExceptT.run_mk, throw, throwThe, MonadExceptOf.throw]
                 | ok _ =>
                     simp only [ExceptT.run_bind, ExceptT.run_pure]
                     cases ha : validateBlockAst tok.blocks.size blk with
-                    | error e =>
-                        simp only [ExceptT.run_mk, pure_bind]
+                    | error e => simp [ExceptT.run_mk]
                     | ok _ =>
-                        unfold_liftCrypto
-                        simp only [ExceptT.run_mk, pure_bind, bind_assoc]
+                        simp only [ExceptT.run_mk, pure_bind, liftCrypto_run, bind_assoc]
                         congr 1; funext r; cases r <;> simp
 
 /-- Unsealed honest token carrying a valid `ChainValid`, `BuiltTokenValid`, and live tail secret key. -/
@@ -1828,7 +1255,12 @@ private theorem createThirdPartyBlock_support_spec
     (hres : res ∈ support (Biscuit.createThirdPartyBlock S.toSignatureSuite req
       ⟨extAlg, extSkBytes⟩ blockCode params context version)) :
     (∀ contents, res = .ok contents →
-      ∃ blk localSt,
+      ∃ parsed blk nextSt localSt,
+        parseBlock blockCode SymbolTable.empty params = .ok parsed ∧
+        finalizeBuiltBlock 1 true SymbolTable.empty
+          { symbols := parsed.symbols.symbols, context, version := none,
+            facts := parsed.facts, rules := parsed.rules, checks := parsed.checks,
+            scope := parsed.scopes, publicKeys := parsed.symbols.publicKeys } version = .ok (blk, nextSt) ∧
         contents.payload = encodeBlock blk ∧
         contents.externalSignature.publicKey = ⟨extAlg, extPkBytes⟩ ∧
         validateBlockVersion 1 true blk = .ok () ∧
@@ -1899,11 +1331,124 @@ private theorem createThirdPartyBlock_support_spec
               (Payload.externalPayloadV1 (encodeBlock pair.1) req.previousSignature) hsig
             refine ⟨fun contents hc => ?_, fun _ blk' nextSt' _ hp' hf' => ?_⟩
             · rw [hres] at hc; cases hc
-              exact ⟨pair.1, localSt, rfl, rfl, hv, hast, hiso, hvs, hextVer⟩
+              exact ⟨parsed, pair.1, pair.2, localSt, rfl, hf, rfl, rfl, hv, hast, hiso, hvs, hextVer⟩
             · cases hp'
               have hpair : pair = (blk', nextSt') := Except.ok.inj (hf.symm.trans hf')
               have h1 : pair.1 = blk' := congrArg Prod.fst hpair
               exact ⟨_, hres, by simp [h1], rfl⟩
+
+private theorem appendThirdPartyBlock_support_spec
+    (S : DeterministicSuite unifSpec)
+    (hComp : ∀ alg, (S.algOf alg).PerfectlyComplete ProbCompRuntime.probComp)
+    (hNonEmpty : ∀ alg pk sk msg σ, σ ∈ support ((S.algOf alg).sign pk sk msg) → σ.isEmpty = false)
+    {rootPk : PublicKey} {tok : Token} (htok : HonestUnsealedToken S rootPk tok)
+    {req : Crypto.ThirdPartyBlockRequest} (hreq : Biscuit.createThirdPartyRequest tok = .ok req)
+    {extAlg : Algorithm} {extPkBytes extSkBytes : ByteArray}
+    (hext : (extPkBytes, extSkBytes) ∈ support (S.algOf extAlg).keygen)
+    (tpCode : String) (tpParams : Params) (tpContext : Option String) (tpVersion : Option UInt32)
+    {contents : ThirdPartyBlockContents}
+    (hcontents : .ok contents ∈ support (Biscuit.createThirdPartyBlock S.toSignatureSuite req
+      ⟨extAlg, extSkBytes⟩ tpCode tpParams tpContext tpVersion))
+    (expectedExternalPk : Option PublicKey) (nextAlg : Algorithm) (decodeLimits : DecodeLimits)
+    (hfitTp : ∀ blk, contents.payload = encodeBlock blk →
+      BlockFits decodeLimits.maxDepth blk ∧ contents.payload.size ≤ decodeLimits.maxMessageSize)
+    {res : Except AuthError Token}
+    (hres : res ∈ support (Biscuit.appendThirdPartyBlock S.toSignatureSuite tok contents
+      expectedExternalPk nextAlg decodeLimits)) :
+    (∀ tok', res = .ok tok' → HonestUnsealedToken S rootPk tok' ∧ tok'.symbols = tok.symbols) ∧
+    (tok.blocks.size + 1 < UInt32.size →
+      (expectedExternalPk = none ∨ expectedExternalPk = some ⟨extAlg, extPkBytes⟩) →
+      ∃ tok', res = .ok tok') := by
+  obtain ⟨⟨hchain, hrootAlg, henc, hbv⟩, _, skLast, hproof, hkpLast⟩ := htok
+  have hsz_eq : tok.blocks.size = 1 + tok.raw.blocks.size := by
+    have := hbv.length_eq; simp only [Array.length_toList, List.length_cons] at this; omega
+  have hnotSealed : tok.raw.isSealed = false := by simp [RawToken.isSealed, hproof]
+  have hreqEq : req = { previousSignature := tok.raw.lastBlock.signature } := by
+    unfold Biscuit.createThirdPartyRequest Crypto.createThirdPartyRequest at hreq
+    simp [hnotSealed] at hreq; exact hreq.symm
+  obtain ⟨_, blk, _, localSt, _, _, hpayEq, hpkEq, hv1, hast1, hiso, hvs, hextVer⟩ :=
+    (createThirdPartyBlock_support_spec S hComp req hext tpCode tpParams tpContext tpVersion hcontents).1
+      contents rfl
+  obtain ⟨hblkFit, hblkLim⟩ := hfitTp blk hpayEq
+  have hdec : decodeBlock contents.payload decodeLimits = .ok blk := by
+    rw [hpayEq]; exact block_roundtrip blk decodeLimits hblkFit (by simpa [hpayEq] using hblkLim)
+  have hve : S.verifyFn contents.externalSignature.publicKey.algorithm
+      contents.externalSignature.publicKey.bytes
+      (Payload.externalPayloadV1 contents.payload tok.raw.lastBlock.signature)
+      contents.externalSignature.signature = true := by rw [hpkEq]; simpa [hreqEq] using hextVer
+  have hve' : ∀ ext, some contents.externalSignature = some ext →
+      S.verifyFn ext.publicKey.algorithm ext.publicKey.bytes
+        (Payload.externalPayloadV1 contents.payload tok.raw.lastBlock.signature)
+        ext.signature = true := fun _ heq => by cases heq; exact hve
+  rw [appendThirdPartyBlock_unfold] at hres
+  by_cases hlim : tok.blocks.size + 1 ≥ UInt32.size
+  · simp only [hlim, ↓reduceIte, support_pure, Set.mem_singleton_iff] at hres
+    exact ⟨fun _ h => (by rw [hres] at h; cases h), fun hlt => by omega⟩
+  · have hvj := validateBlockVersion_ok_indep_idx (j := tok.blocks.size) hv1
+    have hastj := validateBlockAst_ok_indep_idx (j := tok.blocks.size) hast1
+    simp only [hlim, ↓reduceIte, hdec, hvj, hiso, hvs, hastj] at hres
+    rw [mem_support_bind_iff] at hres; obtain ⟨rc, hrc, hres⟩ := hres
+    unfold Crypto.appendThirdPartyBlock at hrc
+    simp only [hnotSealed, Bool.false_eq_true, ↓reduceIte, DeterministicSuite.toSignatureSuite] at hrc
+    have hrc_of_ok : (expectedExternalPk = none ∨ expectedExternalPk = some ⟨extAlg, extPkBytes⟩ ∨
+        ∃ raw', rc = .ok raw') →
+        rc ∈ support (appendSignedBlock S.toSignatureSuite tok.raw
+          contents.payload (some contents.externalSignature) nextAlg 1) := by
+      intro hok
+      cases expectedExternalPk with
+      | none =>
+          simp only [hve, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+            ExceptT.run_bind, ExceptT.run_mk, pure_bind] at hrc
+          simpa [DeterministicSuite.toSignatureSuite] using hrc
+      | some ep =>
+          by_cases hne : (contents.externalSignature.publicKey != ep) = true
+          · simp only [hne, ↓reduceIte, throw, throwThe, MonadExceptOf.throw,
+              ExceptT.run_bind, ExceptT.run_mk, pure_bind, support_pure, Set.mem_singleton_iff] at hrc
+            rcases hok with h | h | ⟨_, hr⟩
+            · cases h
+            · rw [Option.some.inj h, hpkEq] at hne; simp at hne
+            · rw [hr] at hrc; cases hrc
+          · simp only [hne, Bool.false_eq_true, ↓reduceIte, hve, Bool.not_true,
+              ExceptT.run_bind, ExceptT.run_mk, pure_bind] at hrc
+            simpa [DeterministicSuite.toSignatureSuite] using hrc
+    refine ⟨fun tok' hok => ?_, fun _ hexpPk => ?_⟩
+    · cases rc with
+      | error _ => simp at hres; rw [hres] at hok; cases hok
+      | ok raw' =>
+          simp only [support_pure, Set.mem_singleton_iff] at hres
+          have htokEq : tok' = { raw := raw', rootAlg := tok.rootAlg, symbols := tok.symbols, blocks := tok.blocks.push blk } := by
+            rw [hres] at hok; exact (Except.ok.inj hok).symm
+          subst htokEq
+          obtain ⟨newSb, hrawEq, hsbData, hsbExt, hchain', hne', sk', hproof', hkp'⟩ :=
+            (appendSignedBlock_support_spec S hComp hNonEmpty hchain hproof hkpLast
+              contents.payload (some contents.externalSignature) nextAlg 1 hve'
+              (hrc_of_ok (Or.inr (Or.inr ⟨raw', rfl⟩)))).1 raw' rfl
+          refine ⟨⟨⟨hchain', hrootAlg, ?_, ?_⟩, hne', sk', hproof', hkp'⟩, rfl⟩
+          · intro i hi; rw [hrawEq]; simp only [Array.size_push] at hi
+            by_cases hlt : i < tok.blocks.size
+            · have hblk_old : blockAt { tok.raw with blocks := tok.raw.blocks.push newSb, proof := raw'.proof } i = blockAt tok.raw i := by
+                cases i with | zero => rfl | succ k =>
+                  have hk : k < tok.raw.blocks.size := by omega
+                  simp [blockAt, Array.getElem?_push_lt hk, Array.getElem?_eq_getElem hk]
+              rw [hblk_old, Array.getElem_push_lt hlt]; exact henc i hlt
+            · have heq : i = tok.blocks.size := by omega
+              simp only [heq, Array.getElem_push_eq]
+              rw [hsz_eq, Nat.add_comm 1 tok.raw.blocks.size, blockAt_succ_of_lt _ (by simp),
+                Array.getElem_push_eq, hsbData, hpayEq]
+          · rw [hrawEq]
+            have hlen_sbs : (tok.raw.authority :: tok.raw.blocks.toList).length = tok.blocks.size := by simp [hsz_eq]; omega
+            have hfb : tok.symbols.forBlock true blk.symbols blk.publicKeys = .ok (tok.symbols, localSt) := by
+              simp [SymbolTable.forBlock, hiso, bind, Except.bind, pure, Except.pure]
+            simpa [Array.toList_push, List.cons_append] using
+              hbv.append (sb := newSb) (blk := blk)
+                (by rw [Nat.zero_add, hlen_sbs, hsbExt]; exact hvj)
+                (by rw [Nat.zero_add, hlen_sbs]; exact hastj)
+                (by rw [hsbExt]; exact hfb) hvs
+    · obtain ⟨raw', hrcEq⟩ := (appendSignedBlock_support_spec S hComp hNonEmpty hchain hproof hkpLast
+        contents.payload (some contents.externalSignature) nextAlg 1 hve'
+        (hrc_of_ok (hexpPk.imp id Or.inl))).2 (Or.inr rfl)
+      rw [hrcEq] at hres; simp only [support_pure, Set.mem_singleton_iff] at hres
+      exact ⟨_, hres⟩
 
 /-- **Builder Preservation (`createThirdPartyRequest → createThirdPartyBlock → appendThirdPartyBlock`)**:
     when the third-party block payload fits `decodeLimits` (so `decodeBlock` recovers the exact
@@ -1929,95 +1474,9 @@ theorem createThirdPartyRequest_createThirdPartyBlock_appendThirdPartyBlock_buil
       BlockFits decodeLimits.maxDepth blk ∧ contents.payload.size ≤ decodeLimits.maxMessageSize)
     (htok' : .ok tok' ∈ support (Biscuit.appendThirdPartyBlock S.toSignatureSuite tok contents
       expectedExternalPk nextAlg decodeLimits)) :
-    HonestUnsealedToken S rootPk tok' ∧ tok'.symbols = tok.symbols := by
-  obtain ⟨⟨hchain, hrootAlg, henc, hbv⟩, _, skLast, hproof, hkpLast⟩ := htok
-  have hsz_eq : tok.blocks.size = 1 + tok.raw.blocks.size := by
-    have := hbv.length_eq; simp only [Array.length_toList, List.length_cons] at this; omega
-  have hnotSealed : tok.raw.isSealed = false := by simp [RawToken.isSealed, hproof]
-  have hreqEq : req = { previousSignature := tok.raw.lastBlock.signature } := by
-    unfold Biscuit.createThirdPartyRequest Crypto.createThirdPartyRequest at hreq
-    simp [hnotSealed] at hreq; exact hreq.symm
-  obtain ⟨blk, localSt, hpayEq, hpkEq, hv1, hast1, hiso, hvs, hextVer⟩ :=
-    (createThirdPartyBlock_support_spec S hComp req hext tpCode tpParams tpContext tpVersion hcontents).1
-      contents rfl
-  obtain ⟨hblkFit, hblkLim⟩ := hfitTp blk hpayEq
-  have hdec : decodeBlock contents.payload decodeLimits = .ok blk := by
-    rw [hpayEq]
-    exact block_roundtrip blk decodeLimits hblkFit (by simpa [hpayEq] using hblkLim)
-  rw [appendThirdPartyBlock_unfold] at htok'
-  by_cases hlim : tok.blocks.size + 1 ≥ UInt32.size
-  · simp [hlim] at htok'
-  · simp only [hlim, ↓reduceIte, hdec] at htok'
-    have hvj : validateBlockVersion tok.blocks.size true blk = .ok () :=
-      validateBlockVersion_ok_indep_idx hv1
-    have hastj : validateBlockAst tok.blocks.size blk = .ok () :=
-      validateBlockAst_ok_indep_idx hast1
-    simp only [hvj, hiso, hvs, hastj] at htok'
-    rw [mem_support_bind_iff] at htok'
-    obtain ⟨rc, hrc, htok'⟩ := htok'
-    cases rc with
-    | error _ => simp at htok'
-    | ok raw' =>
-        simp only [support_pure, Set.mem_singleton_iff, Except.ok.injEq] at htok'
-        cases htok'
-        unfold Crypto.appendThirdPartyBlock at hrc
-        simp only [hnotSealed, Bool.false_eq_true, ↓reduceIte,
-          DeterministicSuite.toSignatureSuite] at hrc
-        have hve : S.verifyFn contents.externalSignature.publicKey.algorithm
-            contents.externalSignature.publicKey.bytes
-            (Payload.externalPayloadV1 contents.payload tok.raw.lastBlock.signature)
-            contents.externalSignature.signature = true := by
-          rw [hpkEq]; simpa [hreqEq] using hextVer
-        have hrc' : .ok raw' ∈ support (appendSignedBlock S.toSignatureSuite tok.raw
-            contents.payload (some contents.externalSignature) nextAlg 1) := by
-          cases expectedExternalPk with
-          | none =>
-              simp only [hve, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-                ExceptT.run_bind, ExceptT.run_mk, pure_bind] at hrc
-              simpa [DeterministicSuite.toSignatureSuite] using hrc
-          | some ep =>
-              by_cases hne : (contents.externalSignature.publicKey != ep) = true
-              · simp [hne, throw, throwThe, MonadExceptOf.throw,
-                  ExceptT.run_bind, ExceptT.run_mk, pure_bind] at hrc
-              · simp only [hne, Bool.false_eq_true, ↓reduceIte, hve, Bool.not_true,
-                  ExceptT.run_bind, ExceptT.run_mk, pure_bind] at hrc
-                simpa [DeterministicSuite.toSignatureSuite] using hrc
-        have hve' : ∀ ext, some contents.externalSignature = some ext →
-            S.verifyFn ext.publicKey.algorithm ext.publicKey.bytes
-              (Payload.externalPayloadV1 contents.payload tok.raw.lastBlock.signature)
-              ext.signature = true := by
-          intro ext heq; cases heq; exact hve
-        obtain ⟨newSb, hrawEq, hsbData, hsbExt, hchain', hne', sk', hproof', hkp'⟩ :=
-          (appendSignedBlock_support_spec S hComp hNonEmpty hchain hproof hkpLast
-            contents.payload (some contents.externalSignature) nextAlg 1 hve' hrc').1 raw' rfl
-        refine ⟨⟨⟨hchain', hrootAlg, ?_, ?_⟩, hne', sk', hproof', hkp'⟩, rfl⟩
-        · intro i hi
-          rw [hrawEq]
-          simp only [Array.size_push] at hi
-          by_cases hlt : i < tok.blocks.size
-          · have hblk_old : blockAt { tok.raw with blocks := tok.raw.blocks.push newSb, proof := raw'.proof } i =
-                blockAt tok.raw i := by
-              cases i with
-              | zero => rfl
-              | succ k =>
-                  have hk : k < tok.raw.blocks.size := by omega
-                  simp [blockAt, Array.getElem?_push_lt hk, Array.getElem?_eq_getElem hk]
-            rw [hblk_old, Array.getElem_push_lt hlt]
-            exact henc i hlt
-          · have heq : i = tok.blocks.size := by omega
-            simp only [heq, Array.getElem_push_eq]
-            rw [hsz_eq, Nat.add_comm 1 tok.raw.blocks.size, blockAt_succ_of_lt _ (by simp),
-              Array.getElem_push_eq, hsbData, hpayEq]
-        · rw [hrawEq]
-          have hlen_sbs : (tok.raw.authority :: tok.raw.blocks.toList).length = tok.blocks.size := by
-            simp [hsz_eq]; omega
-          have hfb : tok.symbols.forBlock true blk.symbols blk.publicKeys = .ok (tok.symbols, localSt) := by
-            simp [SymbolTable.forBlock, hiso, bind, Except.bind, pure, Except.pure]
-          simpa [Array.toList_push, List.cons_append] using
-            hbv.append (sb := newSb) (blk := blk)
-              (by rw [Nat.zero_add, hlen_sbs, hsbExt]; exact hvj)
-              (by rw [Nat.zero_add, hlen_sbs]; exact hastj)
-              (by rw [hsbExt]; exact hfb) hvs
+    HonestUnsealedToken S rootPk tok' ∧ tok'.symbols = tok.symbols :=
+  (appendThirdPartyBlock_support_spec S hComp hNonEmpty htok hreq hext tpCode tpParams tpContext tpVersion
+    hcontents expectedExternalPk nextAlg decodeLimits hfitTp htok').1 tok' rfl
 
 /-- **Totality (`createThirdPartyRequest → createThirdPartyBlock → appendThirdPartyBlock`)**:
     when `tok.blocks.size + 1 < UInt32.size`, `contents` came from `createThirdPartyBlock` on `req`,
@@ -2047,61 +1506,10 @@ theorem createThirdPartyRequest_createThirdPartyBlock_appendThirdPartyBlock_alwa
     (hres : res ∈ support (Biscuit.appendThirdPartyBlock S.toSignatureSuite tok contents
       expectedExternalPk nextAlg decodeLimits)) :
     ∃ tok', res = .ok tok' ∧ HonestUnsealedToken S rootPk tok' ∧ tok'.symbols = tok.symbols := by
-  have hnotSealed : tok.raw.isSealed = false := by
-    obtain ⟨skLast, hproof, _⟩ := htok.2.2; simp [RawToken.isSealed, hproof]
-  have hreqEq : req = { previousSignature := tok.raw.lastBlock.signature } := by
-    unfold Biscuit.createThirdPartyRequest Crypto.createThirdPartyRequest at hreq
-    simp [hnotSealed] at hreq; exact hreq.symm
-  obtain ⟨blk, localSt, hpayEq, hpkEq, hv1, hast1, hiso, hvs, hextVer⟩ :=
-    (createThirdPartyBlock_support_spec S hComp req hext tpCode tpParams tpContext tpVersion hcontents).1
-      contents rfl
-  obtain ⟨hblkFit, hblkLim⟩ := hfitTp blk hpayEq
-  have hdec : decodeBlock contents.payload decodeLimits = .ok blk := by
-    rw [hpayEq]
-    exact block_roundtrip blk decodeLimits hblkFit (by simpa [hpayEq] using hblkLim)
-  have hres_copy := hres
-  rw [appendThirdPartyBlock_unfold] at hres
-  have hnotLim : ¬ (tok.blocks.size + 1 ≥ UInt32.size) := by omega
-  simp only [hnotLim, ↓reduceIte, hdec,
-    validateBlockVersion_ok_indep_idx hv1, hiso, hvs, validateBlockAst_ok_indep_idx hast1] at hres
-  rw [mem_support_bind_iff] at hres
-  obtain ⟨rc, hrc, hres⟩ := hres
-  unfold Crypto.appendThirdPartyBlock at hrc
-  simp only [hnotSealed, Bool.false_eq_true, ↓reduceIte,
-    DeterministicSuite.toSignatureSuite] at hrc
-  have hve : S.verifyFn contents.externalSignature.publicKey.algorithm
-      contents.externalSignature.publicKey.bytes
-      (Payload.externalPayloadV1 contents.payload tok.raw.lastBlock.signature)
-      contents.externalSignature.signature = true := by
-    rw [hpkEq]; simpa [hreqEq] using hextVer
-  have hveRaw : S.verifyFn extAlg extPkBytes
-      (Payload.externalPayloadV1 contents.payload tok.raw.lastBlock.signature)
-      contents.externalSignature.signature = true := by
-    simpa [hreqEq] using hextVer
-  have hrc' : rc ∈ support (appendSignedBlock S.toSignatureSuite tok.raw
-      contents.payload (some contents.externalSignature) nextAlg 1) := by
-    rcases hexpPk with rfl | rfl
-    · simp only [hve, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-        ExceptT.run_bind, ExceptT.run_mk, pure_bind] at hrc
-      simpa [DeterministicSuite.toSignatureSuite] using hrc
-    · simp only [hpkEq, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hveRaw, Bool.not_true,
-        ExceptT.run_bind, ExceptT.run_mk, pure_bind] at hrc
-      simpa [DeterministicSuite.toSignatureSuite] using hrc
-  obtain ⟨skLast, hproof, hkpLast⟩ := htok.2.2
-  have hve' : ∀ ext, some contents.externalSignature = some ext →
-      S.verifyFn ext.publicKey.algorithm ext.publicKey.bytes
-        (Payload.externalPayloadV1 contents.payload tok.raw.lastBlock.signature)
-        ext.signature = true := by
-    intro ext heq; cases heq; exact hve
-  obtain ⟨raw', hrcEq⟩ := (appendSignedBlock_support_spec S hComp hNonEmpty htok.1.1 hproof hkpLast
-    contents.payload (some contents.externalSignature) nextAlg 1 hve' hrc').2 (Or.inr rfl)
-  rw [hrcEq] at hres
-  simp only [support_pure, Set.mem_singleton_iff] at hres
-  subst hres
-  obtain ⟨hv, hsym⟩ := createThirdPartyRequest_createThirdPartyBlock_appendThirdPartyBlock_builtTokenValid
-    S hComp hNonEmpty htok hreq hext tpCode tpParams tpContext tpVersion hcontents
-    expectedExternalPk nextAlg decodeLimits hfitTp hres_copy
-  exact ⟨_, rfl, hv, hsym⟩
+  have hspec := appendThirdPartyBlock_support_spec S hComp hNonEmpty htok hreq hext tpCode tpParams tpContext tpVersion
+    hcontents expectedExternalPk nextAlg decodeLimits hfitTp hres
+  obtain ⟨tok', rfl⟩ := hspec.2 hcount hexpPk
+  exact ⟨tok', rfl, hspec.1 tok' rfl⟩
 
 /-- **End-to-End Completeness (`appendThirdPartyBlock → toBytes → parseToken → addToken`)**. -/
 theorem appendThirdPartyBlock_end_to_end_complete
@@ -2282,46 +1690,13 @@ private theorem applyTokenOp_builtTokenValid
               have hfitTp : ∀ blk, contents.payload = encodeBlock blk →
                   BlockFits lims.maxDepth blk ∧ contents.payload.size ≤ lims.maxMessageSize := by
                 intro blk hpay
-                have hrc' := hrc
-                rw [createThirdPartyBlock_unfold] at hrc'
-                cases hp : parseBlock code SymbolTable.empty params with
-                | error _ => simp [hp] at hrc'
-                | ok parsed =>
-                    simp only [hp] at hrc'
-                    cases hf : finalizeBuiltBlock 1 true SymbolTable.empty
-                        { symbols := parsed.symbols.symbols, context := ctx, version := none,
-                          facts := parsed.facts, rules := parsed.rules, checks := parsed.checks,
-                          scope := parsed.scopes, publicKeys := parsed.symbols.publicKeys }
-                        ver with
-                    | error _ => simp [hf] at hrc'
-                    | ok pair =>
-                        simp only [hf] at hrc'
-                        rw [mem_support_bind_iff] at hrc'
-                        obtain ⟨rc', hrc', hrc''⟩ := hrc'
-                        cases rc' with
-                        | error _ => simp at hrc''
-                        | ok c' =>
-                            simp only [support_pure, Set.mem_singleton_iff, Except.ok.injEq] at hrc''
-                            subst hrc''
-                            unfold Crypto.createThirdPartyBlock at hrc'
-                            simp only [DeterministicSuite.toSignatureSuite, S.keygen_pk extAlg _ hext] at hrc'
-                            by_cases hemp : req.previousSignature.isEmpty = true
-                            · simp only [hemp, ↓reduceIte, throw, throwThe, MonadExceptOf.throw,
-                                ExceptT.run_bind, ExceptT.run_pure, ExceptT.run_mk, pure_bind,
-                                support_pure, Set.mem_singleton_iff] at hrc'
-                              cases hrc'
-                            · simp only [hemp, Bool.false_eq_true, ↓reduceIte, ExceptT.run_bind,
-                                ExceptT.run_pure, ExceptT.run_mk, bind_assoc, pure_bind] at hrc'
-                              rw [mem_support_bind_iff] at hrc'
-                              obtain ⟨sig, _, hrc'⟩ := hrc'
-                              simp only [support_pure, Set.mem_singleton_iff] at hrc'
-                              cases hrc'
-                              obtain ⟨hbf, hbsz⟩ := hfitOp parsed pair.1 pair.2 hp hf
-                              have heq : encodeBlock blk = encodeBlock pair.1 := hpay.symm
-                              have hblkEq : blk = pair.1 :=
-                                encodeBlock_injective blk pair.1 (by rw [heq]; exact hbf.2) hbf.2 heq
-                              subst hblkEq
-                              exact ⟨hbf, hbsz⟩
+                obtain ⟨parsed, blk0, nextSt0, _, hp, hf, hpay0, _, _, _, _, _, _⟩ :=
+                  (createThirdPartyBlock_support_spec S hComp req hext code params ctx ver hrc).1 contents rfl
+                obtain ⟨hbf, hbsz⟩ := hfitOp parsed blk0 nextSt0 hp hf
+                have hblkEq : blk = blk0 :=
+                  encodeBlock_injective blk blk0 (by rw [← hpay, hpay0]; exact hbf.2) hbf.2 (hpay.symm.trans hpay0)
+                subst hblkEq
+                exact ⟨hbf, by rw [hpay0]; exact hbsz⟩
               exact (createThirdPartyRequest_createThirdPartyBlock_appendThirdPartyBlock_builtTokenValid
                 S hComp hNonEmpty htok hreq hext code params ctx ver hrc
                 (some ⟨extAlg, extPk⟩) nextAlg lims hfitTp htok').1
